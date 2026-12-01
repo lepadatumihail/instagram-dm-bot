@@ -22,7 +22,9 @@
 //   node scripts/post-reel.mjs status --container <id>
 //
 // upload: creates the container and sends the file, then waits for Instagram
-//   to finish processing. The container is good for 24 hours.
+//   to finish processing. The container is good for 24 hours. If the upload
+//   is answered with an error, it still waits: the container's status decides
+//   (on 20 Nov 2026 Instagram processed refused uploads all the same).
 // publish: makes that container public and prints the link.
 //
 // For schedule and upload alike:
@@ -170,12 +172,24 @@ async function schedule() {
   console.log(`To take it back: node scripts/post-reel.mjs cancel --id ${post.id}`);
 }
 
+/**
+ * The topic of a post that was scheduled with one in its meta ({ source, topic, keyword }: whatever
+ * scheduled the post put it there), as a line of its own for the list. Empty for every other post.
+ */
+function topicLine(meta) {
+  const plain = (value) => (typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, 120) : "");
+  const topic = plain(meta?.topic);
+  if (!topic) return "";
+  const more = [plain(meta.source), plain(meta.keyword) && `keyword ${plain(meta.keyword)}`].filter(Boolean).join(", ");
+  return `\n     topic: ${topic}${more ? ` (${more})` : ""}`;
+}
+
 async function list() {
   const posts = await bot().call("GET", "/admin/posts");
   if (posts.length === 0) return console.log("No posts.");
   for (const p of posts) {
     console.log(`${String(p.id).padStart(3)}  ${p.state.padEnd(10)}  ${spell(new Date(p.publishAt))}`);
-    console.log(`     ${p.caption}`);
+    console.log(`     ${p.caption}${topicLine(p.meta)}`);
     console.log(`     video: ${p.video}; cover: ${p.cover}; AI label ${p.aiLabel ? "on" : "off"}${p.link ? `\n     ${p.link}` : ""}${p.note ? `\n     note: ${p.note}` : ""}`);
   }
 }
@@ -234,14 +248,24 @@ async function upload() {
     body: readFileSync(video),
   });
   const body = await sent.text();
-  if (!sent.ok || !/"success"\s*:\s*true/.test(body)) fail(clean(`The upload failed: HTTP ${sent.status}, ${body.slice(0, 400)}`));
-  console.log(`container ${container.id}: ${(size / 1e6).toFixed(1)} MB sent`);
+  // A refusal here is not the end. On 20 Nov 2026 the upload host answered HTTP 400
+  // "ProcessingFailedError" after about 30 s for every file (one it had taken two days
+  // earlier too), and the container's video_status said 0 bytes, "FILE_NOT_FOUND". The
+  // container still went to FINISHED, and the reel published from it was whole (57.9 s,
+  // every frame). So the container's status decides, not this answer.
+  const refused = !sent.ok || !/"success"\s*:\s*true/.test(body);
+  if (refused) console.log(clean(`container ${container.id}: the upload was answered with HTTP ${sent.status}, ${body.slice(0, 300)}. Waiting for the container's own status…`));
+  else console.log(`container ${container.id}: ${(size / 1e6).toFixed(1)} MB sent`);
 
   // Meta suggests waiting up to 5 minutes; a short reel takes well under one.
   for (let i = 0; i < 90; i++) {
     const s = await status(container.id);
-    if (s.status_code === "FINISHED") { console.log(`container ${container.id}: FINISHED, ready to publish (it expires in 24 hours)`); return; }
-    if (s.status_code !== "IN_PROGRESS") fail(clean(`container ${container.id}: ${s.status_code}, ${s.status ?? "no detail"}`));
+    if (s.status_code === "FINISHED") {
+      console.log(`container ${container.id}: FINISHED, ready to publish (it expires in 24 hours)`);
+      if (refused) console.log("The upload answer was an error, so after publishing check the live video: its length and a few frames (ffprobe on the media's media_url).");
+      return;
+    }
+    if (s.status_code !== "IN_PROGRESS") fail(clean(`container ${container.id}: ${s.status_code}, ${s.status ?? "no detail"}${refused ? `; the upload answer was HTTP ${sent.status}, ${body.slice(0, 300)}` : ""}`));
     if (i % 3 === 0) console.log(`container ${container.id}: processing…`);
     await sleep(5000);
   }

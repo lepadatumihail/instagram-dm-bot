@@ -1,11 +1,4 @@
 {
-  "GUIDE": {
-    "promise": "the guide",
-    "source": "guide.md",
-    "messages": [
-      "Here you go 👇\n\nThe guide: example.com/guide\n\nStart with page 2 if you're short on time."
-    ]
-  },
   "KEY": {
     "promise": "the checklist",
     "source": "key.md",
@@ -18,6 +11,13 @@
     "source": "test.md",
     "messages": [
       "Here you go 👇\n\n1. The tool: example.com/tool\n2. My settings: example.com/settings"
+    ]
+  },
+  "WORKFLOW": {
+    "promise": "the workflow",
+    "source": "workflow.md",
+    "messages": [
+      "Here you go 👇\n\nThe workflow: example.com/workflow\n\nStart with step 2 if you're short on time."
     ]
   }
 }

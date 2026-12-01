@@ -15,6 +15,9 @@ import { config, DAY, MINUTE } from "./config.ts";
  *   an hourly limit;
  * - posts: the reels scheduled for publishing, and how far each has got
  *   (instagram/posts.ts);
+ * - giveaways: the keywords added while the bot runs, and what each sends
+ *   (instagram/giveaways.ts). The keywords built at deploy time are not in
+ *   here: they stay in data/giveaways.json;
  * - kv: what the bot learns as it runs, like the refreshed access token.
  *
  * comments and deliveries are also the line of messages waiting to go out
@@ -22,6 +25,8 @@ import { config, DAY, MINUTE } from "./config.ts";
  *   waiting → sending → sent
  *                     → waiting again, until due_at (a failure that may pass)
  *                     → failed (Meta refused it, or its time ran out)
+ *                     → skipped (a comment only: the same person got this
+ *                       keyword's teaser less than an hour before)
  * While a row is 'sending', due_at is when the bot stops believing it: a send
  * takes seconds, so a row still 'sending' two minutes on belongs to a process
  * that died mid-send. A comment is then taken up again (Instagram allows one
@@ -91,8 +96,18 @@ export function openDb(path = config.dbPath): void {
       media_id TEXT,
       permalink TEXT,
       error TEXT,
+      upload_error TEXT,
+      meta TEXT,
       attempts INTEGER NOT NULL DEFAULT 0,
       due_at INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS giveaways (
+      keyword TEXT PRIMARY KEY,
+      promise TEXT NOT NULL,
+      source TEXT NOT NULL,
+      messages TEXT NOT NULL,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
@@ -106,13 +121,17 @@ export function openDb(path = config.dbPath): void {
   addColumn("comments", "due_at", "INTEGER NOT NULL DEFAULT 0");
   addColumn("deliveries", "attempts", "INTEGER NOT NULL DEFAULT 0");
   addColumn("deliveries", "due_at", "INTEGER NOT NULL DEFAULT 0");
+  // Posts scheduled before the bot kept what an upload was answered with have none: their uploads were plain yeses.
+  addColumn("posts", "upload_error", "TEXT");
+  // Nor do they have a meta: a post could only be given one later.
+  addColumn("posts", "meta", "TEXT");
   db.exec(`
     CREATE INDEX IF NOT EXISTS comments_in_line ON comments (status, due_at);
     CREATE INDEX IF NOT EXISTS deliveries_in_line ON deliveries (status, due_at);
   `);
 }
 
-function addColumn(table: "comments" | "deliveries", column: string, type: string): void {
+function addColumn(table: "comments" | "deliveries" | "posts", column: string, type: string): void {
   const exists = conn().prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(column);
   if (!exists) conn().exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
 }
@@ -174,7 +193,7 @@ export function queueComment(c: CommentJob, now = Date.now()): boolean {
   return Number(result.changes) === 1;
 }
 
-/** Where a comment stands ('waiting', 'sending', 'sent', 'failed'), or undefined when the bot has never seen it. */
+/** Where a comment stands ('waiting', 'sending', 'sent', 'failed', 'skipped'), or undefined when the bot has never seen it. */
 export function commentStatus(commentId: string): string | undefined {
   const row = conn().prepare("SELECT status FROM comments WHERE comment_id = ?").get(commentId) as { status: string } | undefined;
   return row?.status;
@@ -226,10 +245,26 @@ type Outcome = {
 };
 
 /** Records how a comment's try ended. */
-export function settleComment(commentId: string, status: "sent" | "waiting" | "failed", outcome: Outcome = {}, now = Date.now()): void {
+export function settleComment(commentId: string, status: "sent" | "waiting" | "failed" | "skipped", outcome: Outcome = {}, now = Date.now()): void {
   conn()
     .prepare("UPDATE comments SET status = ?, error = ?, due_at = ?, strikes = strikes + ?, updated_at = ? WHERE comment_id = ?")
     .run(status, outcome.error ?? null, outcome.dueAt ?? 0, outcome.strike ? 1 : 0, now, commentId);
+}
+
+/**
+ * The same person's teaser for the same keyword under another comment: the
+ * one being sent right now if there is one, else the latest that went out,
+ * with when (for a sent row, updated_at is when it went). queue.ts sends no
+ * second teaser soon after a first.
+ */
+export function otherTeaser(username: string, keyword: string, commentId: string): { status: "sent" | "sending"; at: number } | undefined {
+  return conn()
+    .prepare(`
+      SELECT status, updated_at AS at FROM comments
+      WHERE username = ? AND keyword = ? AND comment_id != ? AND status IN ('sent', 'sending')
+      ORDER BY status = 'sending' DESC, updated_at DESC LIMIT 1
+    `)
+    .get(username, keyword, commentId) as { status: "sent" | "sending"; at: number } | undefined;
 }
 
 export type Requeued = { commentId: string; username: string; keyword: string; error: string | null };
@@ -348,6 +383,28 @@ export function inLine(): { comments: number; deliveries: number } {
   return { comments: count("comments"), deliveries: count("deliveries") };
 }
 
+/** How many comments got their private reply after `since` (for a sent row, updated_at is when it went). */
+export function answeredSince(since: number): number {
+  return (conn().prepare("SELECT COUNT(*) AS count FROM comments WHERE status = 'sent' AND updated_at > ?").get(since) as { count: number }).count;
+}
+
+/** When the oldest comment still in line was made, or undefined when the line is empty. */
+export function oldestInLine(): number | undefined {
+  const row = conn().prepare("SELECT MIN(created_at) AS at FROM comments WHERE status IN ('waiting', 'sending')").get() as { at: number | null };
+  return row.at ?? undefined;
+}
+
+/**
+ * Notes a giveaway that went out some other way than the line of giveaways:
+ * as a comment's private reply (via "reply", queue.ts). For the counts in
+ * /admin/stats, and so a tap a moment later counts as a double tap.
+ */
+export function recordDelivery(userId: string, keyword: string, via: string, now = Date.now()): void {
+  conn()
+    .prepare("INSERT INTO deliveries (user_id, keyword, via, status, attempts, created_at) VALUES (?, ?, ?, 'sent', 1, ?)")
+    .run(userId, keyword, via, now);
+}
+
 /** Counts per keyword and status: teasers (waiting, sent, failed), giveaways by button tap or keyword DM. */
 export function stats() {
   return {
@@ -394,6 +451,17 @@ export type Post = {
   mediaId: string | null;
   permalink: string | null;
   error: string | null;
+  /**
+   * What Instagram's upload host answered when it didn't plainly take the
+   * video. From then on the container's own status decides (posts.ts).
+   */
+  uploadError: string | null;
+  /**
+   * What whoever scheduled the post wants to find again: a small object of
+   * their own, like { source, topic, keyword }. The bot keeps it and hands it
+   * back; it never acts on it. Null for a post scheduled without one.
+   */
+  meta: Record<string, unknown> | null;
   attempts: number;
   /** The timer leaves the post alone until then. */
   dueAt: number;
@@ -411,11 +479,23 @@ const POST_COLUMNS = {
   mediaId: "media_id",
   permalink: "permalink",
   error: "error",
+  uploadError: "upload_error",
   attempts: "attempts",
   dueAt: "due_at",
 } as const;
 
 export type PostChanges = Partial<Pick<Post, keyof typeof POST_COLUMNS>>;
+
+/** A post's meta as it was stored: a JSON object, or null when there is none. */
+function toMeta(text: unknown): Record<string, unknown> | null {
+  if (typeof text !== "string") return null;
+  try {
+    const meta: unknown = JSON.parse(text);
+    return typeof meta === "object" && meta !== null && !Array.isArray(meta) ? (meta as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
 
 function toPost(r: Record<string, unknown>): Post {
   return {
@@ -435,6 +515,8 @@ function toPost(r: Record<string, unknown>): Post {
     mediaId: r.media_id as string | null,
     permalink: r.permalink as string | null,
     error: r.error as string | null,
+    uploadError: r.upload_error as string | null,
+    meta: toMeta(r.meta),
     attempts: r.attempts as number,
     dueAt: r.due_at as number,
     createdAt: r.created_at as number,
@@ -443,15 +525,25 @@ function toPost(r: Record<string, unknown>): Post {
 }
 
 export function addPost(
-  post: { caption: string; publishAt: number; thumbOffset?: number; coverUrl?: string; aiLabel: boolean; shareToFeed: boolean },
+  post: { caption: string; publishAt: number; thumbOffset?: number; coverUrl?: string; aiLabel: boolean; shareToFeed: boolean; meta?: Record<string, unknown> },
   now = Date.now(),
 ): number {
   const result = conn()
     .prepare(`
-      INSERT INTO posts (caption, publish_at, thumb_offset, cover_url, ai_label, share_to_feed, state, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'scheduled', ?, ?)
+      INSERT INTO posts (caption, publish_at, thumb_offset, cover_url, ai_label, share_to_feed, meta, state, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?)
     `)
-    .run(post.caption, post.publishAt, post.thumbOffset ?? null, post.coverUrl ?? null, post.aiLabel ? 1 : 0, post.shareToFeed ? 1 : 0, now, now);
+    .run(
+      post.caption,
+      post.publishAt,
+      post.thumbOffset ?? null,
+      post.coverUrl ?? null,
+      post.aiLabel ? 1 : 0,
+      post.shareToFeed ? 1 : 0,
+      post.meta ? JSON.stringify(post.meta) : null,
+      now,
+      now,
+    );
   return Number(result.lastInsertRowid);
 }
 
@@ -493,4 +585,74 @@ export function changePost(id: number, from: PostState | PostState[], changes: P
     .prepare(`UPDATE posts SET ${sets} WHERE id = ? AND state IN (${states.map(() => "?").join(", ")})`)
     .run(...keys.map((key) => changes[key] ?? null), now, id, ...states);
   return Number(result.changes) === 1;
+}
+
+/**
+ * A keyword added while the bot runs, as its row holds it. What such a
+ * keyword means next to the ones in data/giveaways.json is in
+ * instagram/giveaways.ts.
+ */
+export type GiveawayRow = {
+  keyword: string;
+  promise: string;
+  source: string;
+  /** The DM, one text per message. Empty only for a row whose text can't be read, which nothing here writes. */
+  messages: string[];
+  createdAt: number;
+  updatedAt: number;
+};
+
+function toGiveawayRow(r: Record<string, unknown>): GiveawayRow {
+  // The messages are kept as a JSON list of texts. Anything else in that column counts as no text at all,
+  // so a row somebody edited by hand can't trip up a send.
+  let messages: unknown;
+  try {
+    messages = JSON.parse(r.messages as string);
+  } catch {
+    messages = undefined;
+  }
+  const readable = Array.isArray(messages) && messages.every((message) => typeof message === "string" && message !== "");
+  return {
+    keyword: r.keyword as string,
+    promise: r.promise as string,
+    source: r.source as string,
+    messages: readable ? (messages as string[]) : [],
+    createdAt: r.created_at as number,
+    updatedAt: r.updated_at as number,
+  };
+}
+
+/** One runtime keyword's row, or undefined when it isn't one. */
+export function giveawayRow(keyword: string): GiveawayRow | undefined {
+  const row = conn().prepare("SELECT * FROM giveaways WHERE keyword = ?").get(keyword) as Record<string, unknown> | undefined;
+  return row && toGiveawayRow(row);
+}
+
+/** Every runtime keyword's row, in the order of the alphabet. */
+export function giveawayRows(): GiveawayRow[] {
+  const rows = conn().prepare("SELECT * FROM giveaways ORDER BY keyword").all() as Record<string, unknown>[];
+  return rows.map(toGiveawayRow);
+}
+
+/** The runtime keywords alone. The matcher asks for them with every DM, so their texts are left where they are. */
+export function giveawayKeywords(): string[] {
+  const rows = conn().prepare("SELECT keyword FROM giveaways ORDER BY keyword").all() as { keyword: string }[];
+  return rows.map((row) => row.keyword);
+}
+
+/** Adds a runtime keyword, or replaces what it sends. True when the keyword was there before. */
+export function saveGiveawayRow(row: Pick<GiveawayRow, "keyword" | "promise" | "source" | "messages">, now = Date.now()): boolean {
+  const replaced = conn().prepare("SELECT 1 FROM giveaways WHERE keyword = ?").get(row.keyword) !== undefined;
+  conn()
+    .prepare(`
+      INSERT INTO giveaways (keyword, promise, source, messages, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (keyword) DO UPDATE SET promise = excluded.promise, source = excluded.source, messages = excluded.messages, updated_at = excluded.updated_at
+    `)
+    .run(row.keyword, row.promise, row.source, JSON.stringify(row.messages), now, now);
+  return replaced;
+}
+
+/** Removes a runtime keyword. False when there was none. */
+export function deleteGiveawayRow(keyword: string): boolean {
+  return Number(conn().prepare("DELETE FROM giveaways WHERE keyword = ?").run(keyword).changes) === 1;
 }

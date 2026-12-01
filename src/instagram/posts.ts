@@ -8,6 +8,7 @@ import { alert } from "../alert.ts";
 import { config, DAY, MINUTE, SECOND } from "../config.ts";
 import { type Post, type PostState, addPost, changePost, getPost, listPosts, postsInHand } from "../db.ts";
 import {
+  type ContainerStatus,
   containerStatus,
   createReelContainer,
   describe,
@@ -49,7 +50,25 @@ import { parseTime } from "./match.ts";
  *   five minutes is that believed and the publish tried again, three times
  *   at most;
  * - every change of state is made only if the post is still in the state the
- *   step found it in, so a post cancelled a moment ago stays cancelled.
+ *   step found it in, so a post cancelled a moment ago stays cancelled;
+ * - a post holds one container at a time and is only ever published from
+ *   that one. A container the bot moved on from is never published, even if
+ *   Instagram finishes it later.
+ *
+ * What the upload host answers isn't the last word. On 20 Nov 2026 it
+ * answered every file with HTTP 400 "ProcessingFailedError" after about 30
+ * seconds (the container's video_status said 0 bytes, "FILE_NOT_FOUND"), and
+ * the container went on to FINISHED all the same: the reel published from it
+ * was whole. So:
+ * - an upload answered with an error goes on to "processing" with its
+ *   container, and the container's status decides: FINISHED goes out at its
+ *   time, ERROR or EXPIRED ends it as failed, and IN_PROGRESS is waited for
+ *   as long as the post could still go out (POST_GRACE_MINUTES after its
+ *   time), then it's missed. No second container is opened for it;
+ * - an upload that failed in a way that may pass (no answer, Instagram
+ *   failing inside) is tried again with a new container, but the container it
+ *   left is asked first: FINISHED means the video got there, and the post
+ *   goes on with that one instead.
  */
 
 /**
@@ -75,6 +94,8 @@ const CONTAINER_LIFE = DAY;
 const MAX_CAPTION = 2200;
 const MAX_HASHTAGS = 30;
 const MAX_MENTIONS = 20;
+/** The most a post's meta may weigh as JSON, in bytes: it is a note of a few fields, not a place to keep files. */
+const MAX_META_BYTES = 2000;
 
 /** A request the admin API turns down, with the HTTP status to answer and a sentence for whoever asked. */
 export class Refused extends Error {
@@ -104,22 +125,31 @@ export function summary(post: Post) {
     ...(post.containerId ? { container: post.containerId } : {}),
     ...(post.mediaId ? { media: post.mediaId } : {}),
     ...(post.permalink ? { link: post.permalink } : {}),
+    ...(post.uploadError ? { uploadError: post.uploadError } : {}),
     ...(post.error ? { note: post.error } : {}),
+    ...(post.meta ? { meta: post.meta } : {}),
   };
 }
 
-export function allPosts() {
-  return listPosts().map(summary);
+/**
+ * Every post. With `source`, only the ones whose meta names that source
+ * ({ "source": "factory" }), so whoever schedules posts can ask for its own:
+ * what it scheduled before, and what became of each.
+ */
+export function allPosts(source?: string) {
+  const posts = source === undefined ? listPosts() : listPosts().filter((post) => post.meta?.source === source);
+  return posts.map(summary);
 }
 
 /**
  * Checks a new post and puts it on the schedule. `at` is "now" or a time
  * with its offset ("2026-11-20T18:30:00+01:00", or ending in Z): the server
- * doesn't guess a time zone.
+ * doesn't guess a time zone. `meta` is an object of the sender's own
+ * ({ source, topic, keyword }, say), kept with the post and shown with it.
  */
 export function createPost(input: unknown, now = Date.now()) {
   if (typeof input !== "object" || input === null) throw new Refused(400, "Send the post as JSON: { caption, at, … }.");
-  const { caption, at, thumbOffset, coverUrl, aiLabel = false, shareToFeed = true } = input as Record<string, unknown>;
+  const { caption, at, thumbOffset, coverUrl, aiLabel = false, shareToFeed = true, meta } = input as Record<string, unknown>;
 
   if (typeof caption !== "string") throw new Refused(400, "caption is missing.");
   const text = caption.trim();
@@ -149,7 +179,18 @@ export function createPost(input: unknown, now = Date.now()) {
   }
   if (typeof aiLabel !== "boolean" || typeof shareToFeed !== "boolean") throw new Refused(400, "aiLabel and shareToFeed are true or false.");
 
-  const id = addPost({ caption: text, publishAt, thumbOffset: thumbOffset as number | undefined, coverUrl: coverUrl as string | undefined, aiLabel, shareToFeed }, now);
+  // A null meta is no meta, the same as leaving it out.
+  const own = meta ?? undefined;
+  if (own !== undefined && (typeof own !== "object" || Array.isArray(own))) {
+    throw new Refused(400, 'meta is an object of your own, like { "source": "factory", "topic": "github:meta/astryx" }.');
+  }
+  const metaBytes = own === undefined ? 0 : Buffer.byteLength(JSON.stringify(own), "utf8");
+  if (metaBytes > MAX_META_BYTES) throw new Refused(400, `meta is ${metaBytes} bytes as JSON; the bot keeps ${MAX_META_BYTES} at most.`);
+
+  const id = addPost(
+    { caption: text, publishAt, thumbOffset: thumbOffset as number | undefined, coverUrl: coverUrl as string | undefined, aiLabel, shareToFeed, meta: own as Record<string, unknown> | undefined },
+    now,
+  );
   return { ...summary(getPost(id) as Post), next: `Send the video: PUT /admin/posts/${id}/video with the file as the body.` };
 }
 
@@ -284,7 +325,8 @@ async function step(post: Post, at: Clock): Promise<void> {
       return upload(post, at);
     }
     case "uploading":
-      // Still "uploading" at the start of a step means the last try didn't finish (a restart, a failure): start over with a new container.
+      // Still "uploading" at the start of a step means the last try didn't finish (a restart, a failure that may pass):
+      // upload() asks the container it left whether it got the video after all, and starts over with a new one if not.
       return upload(post, at);
     case "processing":
       return checkProcessing(post, at);
@@ -298,6 +340,7 @@ async function step(post: Post, at: Clock): Promise<void> {
 async function upload(post: Post, at: Clock): Promise<void> {
   if (at() - post.publishAt > config.postGrace) return miss(post, "its video couldn't be handed to Instagram in time");
   if (!post.file || post.size === null || !existsSync(path(post.file))) return fail(post, "its video file is gone from the server");
+  if (post.containerId && (await leftContainerHasIt(post, at))) return;
   const container = await createReelContainer({
     caption: post.caption,
     shareToFeed: post.shareToFeed,
@@ -307,25 +350,77 @@ async function upload(post: Post, at: Clock): Promise<void> {
   });
   if (!container.id || !container.uri) throw new GraphError(`Instagram gave no upload address: ${JSON.stringify(container).slice(0, 200)}`, 400);
   if (!changePost(post.id, "uploading", { containerId: container.id, containerAt: at() })) return;
-  await sendVideo(container.uri, path(post.file), post.size);
+  try {
+    await sendVideo(container.uri, path(post.file), post.size);
+  } catch (e) {
+    // What may pass (no answer, Instagram failing inside, a rate limit, the token) is tried again: setback(), then upload().
+    if (!(e instanceof GraphError) || failureKind(e) !== "permanent") throw e;
+    // A refusal, or an answer that isn't a plain yes. That isn't the end (the top of this file says why): checkProcessing() asks the container.
+    const answer = describe(e);
+    const note = `the upload got "${answer}"; waiting for the container's status, which decides`;
+    if (!changePost(post.id, "uploading", { state: "processing", attempts: 0, uploadError: answer, error: note, dueAt: at() + FIRST_LOOK })) return;
+    console.warn(`post ${post.id}: the upload to container ${container.id} was answered with an error (${answer}); not giving up: the container's status decides, and no second container is opened`);
+    return;
+  }
   if (!changePost(post.id, "uploading", { state: "processing", attempts: 0, dueAt: at() + FIRST_LOOK })) return;
   console.log(`post ${post.id}: video sent to Instagram (container ${container.id}), due ${when(post.publishAt)}`);
 }
 
+/**
+ * The container a try that didn't finish left behind (its upload got no
+ * answer, or the bot restarted in the middle of it). The video may have got
+ * there all the same. FINISHED: the post goes on with it, and the video isn't
+ * sent again. PUBLISHED: it's out. Anything else: false, and upload() opens a
+ * new container; the post then holds only the new one, so this one is never
+ * published.
+ */
+async function leftContainerHasIt(post: Post, at: Clock): Promise<boolean> {
+  const id = post.containerId ?? "";
+  let status: ContainerStatus;
+  try {
+    status = await containerStatus(id);
+  } catch (e) {
+    // No word now (no answer, the token, a limit): setback() waits, and the next try asks again. Meta turning the
+    // question down (a container it no longer knows) is an answer: that container won't be published.
+    if (failureKind(e) !== "permanent") throw e;
+    status = { status: describe(e) };
+  }
+  if (status.status_code === "PUBLISHED") {
+    await itWentOut(post, at, "it was published from somewhere else");
+    return true;
+  }
+  if (status.status_code !== "FINISHED") {
+    console.warn(`post ${post.id}: container ${id}, left by an upload that didn't finish, is ${status.status_code ?? `unknown (${status.status ?? "no status"})`}: sending the video again, to a new container`);
+    return false;
+  }
+  console.log(`post ${post.id}: container ${id}, left by an upload that didn't finish, is FINISHED: the video got there, so it goes out from that container and isn't sent again`);
+  if (!changePost(post.id, "uploading", { state: "ready", attempts: 0, error: null, dueAt: 0 })) return true;
+  await publishWhenDue({ ...post, state: "ready", attempts: 0 }, at);
+  return true;
+}
+
 async function checkProcessing(post: Post, at: Clock): Promise<void> {
   const status = await containerStatus(post.containerId ?? "");
+  // What the upload was answered with, when it wasn't a plain yes: then this status is all there is to go on.
+  const refused = post.uploadError;
   switch (status.status_code) {
     case "FINISHED":
-      if (!changePost(post.id, "processing", { state: "ready", attempts: 0, dueAt: 0 })) return;
+      if (!changePost(post.id, "processing", { state: "ready", attempts: 0, ...(refused ? { error: null } : {}), dueAt: 0 })) return;
+      if (refused) console.log(`post ${post.id}: container ${post.containerId} is FINISHED although its upload was answered with an error: it goes out from that container at its time`);
       return publishWhenDue({ ...post, state: "ready", attempts: 0 }, at);
     case "IN_PROGRESS":
-      if (at() - (post.containerAt ?? at()) > PROCESSING_LIMIT) return fail(post, "Instagram was still processing the video after 30 minutes");
+      if (refused) {
+        // Instagram may finish it yet, as it did on 20 Nov 2026: waited for as long as the post could still go out.
+        if (at() - post.publishAt > config.postGrace) return miss(post, `Instagram was still processing the video, and its upload had been answered with an error (${refused})`);
+      } else if (at() - (post.containerAt ?? at()) > PROCESSING_LIMIT) {
+        return fail(post, "Instagram was still processing the video after 30 minutes");
+      }
       changePost(post.id, "processing", { dueAt: at() + POLL });
       return;
     case "PUBLISHED":
       return itWentOut(post, at, "it was published from somewhere else");
     default:
-      return fail(post, `Instagram couldn't use the video (${status.status_code ?? "no status"}${status.status ? `: ${status.status}` : ""})`);
+      return fail(post, `Instagram couldn't use the video (${status.status_code ?? "no status"}${status.status ? `: ${status.status}` : ""})${refused ? `, and its upload had been answered with an error (${refused})` : ""}`);
   }
 }
 
@@ -389,26 +484,34 @@ async function afterPublish(post: Post, at: Clock): Promise<void> {
   return publish({ ...post, attempts: post.attempts + 1 }, at);
 }
 
+/**
+ * For a reel whose upload was answered with an error and that Instagram finished anyway: the bot can't see the
+ * video, only that Instagram finished it. (On 20 Nov 2026 it was whole.) Empty for every other reel.
+ */
+const checkTheVideo = (post: Post) => (post.uploadError ? `its upload was answered with an error (${post.uploadError}), so check that the video plays whole` : "");
+
 /** Instagram says the container is published, but the bot doesn't have the new post's id: look it up among the latest posts. */
 async function itWentOut(post: Post, at: Clock, how: string): Promise<void> {
   const since = (post.publishingAt ?? post.containerAt ?? at()) - 10 * MINUTE;
   const latest = await listMedia(10).catch(() => []);
   const match = latest.find((m) => (m.caption ?? "").trim() === post.caption && parseTime(m.timestamp ?? "") >= since);
-  if (!changePost(post.id, ["processing", "ready", "publishing"], { state: "published", mediaId: match?.id ?? null, permalink: match?.permalink ?? null, error: how || null, dueAt: 0 })) return;
+  const note = [how, checkTheVideo(post)].filter(Boolean).join("; ");
+  if (!changePost(post.id, ["uploading", "processing", "ready", "publishing"], { state: "published", mediaId: match?.id ?? null, permalink: match?.permalink ?? null, error: note || null, dueAt: 0 })) return;
   done(post);
-  void alert(`post ${post.id} out`, `the reel scheduled for ${when(post.publishAt)} is out${how ? ` (${how})` : ""}: ${match?.permalink ?? "Instagram says so, but I couldn't find its link"}`);
+  void alert(`post ${post.id} out`, `the reel scheduled for ${when(post.publishAt)} is out${note ? ` (${note})` : ""}: ${match?.permalink ?? "Instagram says so, but I couldn't find its link"}`);
 }
 
 /** The publish answered with the new post's id. */
 async function itIsOut(post: Post, mediaId: string, at: Clock): Promise<void> {
   // First of all, written down: it is out, whatever happens to the rest of this step.
-  changePost(post.id, "publishing", { state: "published", mediaId, error: null, dueAt: 0 });
+  changePost(post.id, "publishing", { state: "published", mediaId, error: checkTheVideo(post) || null, dueAt: 0 });
   done(post);
   const permalink = await getPermalink(mediaId).catch(() => "");
   if (permalink) changePost(post.id, "published", { permalink });
   const late = Math.round((at() - post.publishAt) / SECOND);
-  console.log(`post ${post.id}: published${late > 90 ? ` ${Math.round(late / 60)} min late` : ""}: ${permalink || `media ${mediaId}`}`);
-  void alert(`post ${post.id} out`, `the reel scheduled for ${when(post.publishAt)} is out: ${permalink || `media ${mediaId} (no link came back)`}`);
+  const check = checkTheVideo(post);
+  console.log(`post ${post.id}: published${late > 90 ? ` ${Math.round(late / 60)} min late` : ""}: ${permalink || `media ${mediaId}`}${check ? ` (${check})` : ""}`);
+  void alert(`post ${post.id} out`, `the reel scheduled for ${when(post.publishAt)} is out${check ? ` (${check})` : ""}: ${permalink || `media ${mediaId} (no link came back)`}`);
 }
 
 /** The video has done its job, or never will. */

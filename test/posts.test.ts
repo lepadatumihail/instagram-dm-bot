@@ -21,14 +21,16 @@ process.env.IG_USER_ID = "OWNER-IG";
 delete process.env.TELEGRAM_BOT_TOKEN;
 after(() => mock.close());
 
-// What the bot tells its owner (alert() logs it and sends it to Telegram): kept here to check, and out of the test output.
+// What the bot tells its owner (alert() logs it and sends it to Telegram), and what else it logs on the way (which path
+// a post took): kept here to check, and out of the test output.
 const alerts: string[] = [];
+const logs: string[] = [];
 const realError = console.error;
 const realWarn = console.warn;
 const realLog = console.log;
 console.error = (...line: unknown[]) => void alerts.push(line.join(" "));
-console.warn = () => undefined;
-console.log = () => undefined;
+console.warn = (...line: unknown[]) => void logs.push(line.join(" "));
+console.log = (...line: unknown[]) => void logs.push(line.join(" "));
 after(() => Object.assign(console, { error: realError, warn: realWarn, log: realLog }));
 
 let now = 0;
@@ -37,6 +39,7 @@ beforeEach(() => {
   openDb(":memory:");
   mock.reset();
   alerts.length = 0;
+  logs.length = 0;
   process.env.IG_ACCESS_TOKEN = "seed-token";
   process.env.POSTS_DIR = mkdtempSync(join(tmpdir(), "instagram-dm-bot-posts-"));
   for (const name of ["POST_LEAD_MINUTES", "POST_GRACE_MINUTES", "POST_MAX_MB"]) delete process.env[name];
@@ -68,6 +71,8 @@ const isPublish = (c: Call) => c.method === "POST" && c.path.endsWith("/media_pu
 const isStatus = (c: Call) => c.method === "GET" && /^\/CONT\d+$/.test(c.path);
 const count = (which: (c: Call) => boolean) => mock.calls.filter(which).length;
 const containerOf = (id: number) => mock.state.containers[getPost(id)?.containerId ?? ""];
+/** Whether the bot logged these words about this post. */
+const said = (id: number, words: string) => logs.some((line) => line.startsWith(`post ${id}:`) && line.includes(words));
 
 /** Runs the timer at a few moments in a row, `step` apart, starting at `from`. The stand-in API's clock moves along. */
 async function tick(from: number, times = 1, step = 35 * SECOND): Promise<void> {
@@ -375,6 +380,181 @@ describe("when something goes wrong before the publish", () => {
   });
 });
 
+describe("when Instagram's upload host answers with an error, as it did on 20 Nov 2026", () => {
+  /** What rupload.facebook.com answered every upload with on 20 Nov 2026, after about 30 seconds. */
+  const REFUSAL = '{"debug_info":{"retriable":false,"type":"ProcessingFailedError","message":"Request processing failed"}}';
+  const ANSWER = "Instagram didn't take the video: Request processing failed (HTTP 400)";
+  /** Every upload gets that answer. What the container does after it is up to each test. */
+  const refuseUploads = () => mock.state.faults.push({ when: isUpload, status: 400, raw: REFUSAL });
+
+  it("asks the container instead of giving up, and publishes it once, at its time, when Instagram finishes it", async () => {
+    const id = await schedule(30);
+    refuseUploads();
+    await tick(now + 15 * MINUTE);
+    assert.equal(state(id), "processing", "not failed: the container's status decides");
+    const container = containerOf(id).id;
+    assert.equal(getPost(id)?.uploadError, ANSWER);
+    assert.equal(allPosts()[0].uploadError, ANSWER, "and /admin/posts shows it");
+    assert.ok(said(id, `the upload to container ${container} was answered with an error (${ANSWER}); not giving up`), "the log says which way it went");
+    assert.equal(alerts.length, 0, `nothing to tell the owner yet: ${alerts}`);
+
+    await tick(now + 15 * MINUTE + 35 * SECOND, 3);
+    assert.equal(state(id), "processing", "Instagram still says IN_PROGRESS");
+    containerOf(id).status_code = "FINISHED"; // and then it processes the video all the same
+    await tick(now + 18 * MINUTE);
+    assert.equal(state(id), "ready");
+    assert.ok(said(id, `container ${container} is FINISHED although its upload was answered with an error`));
+    await tick(now + 30 * MINUTE - SECOND);
+    assert.equal(count(isPublish), 0, "not before its time");
+
+    await tick(now + 30 * MINUTE);
+    assert.equal(state(id), "published");
+    assert.deepEqual(mock.published(), [[container, getPost(id)?.mediaId]], "from the container whose upload was answered with an error");
+    assert.match(getPost(id)?.error ?? "", /check that the video plays whole/, "the bot can't see the video, so it says to look");
+    assert.ok(alerts.some((a) => a.includes("is out (its upload was answered with an error") && a.includes("check that the video plays whole): https://www.instagram.com/reel/")));
+    await tick(now + 31 * MINUTE, 5, 10 * MINUTE);
+    assert.equal(count(isPublish), 1, "once");
+    assert.equal(count(isContainer), 1, "no second container was opened");
+    assert.equal(count(isUpload), 1, "and the video wasn't sent again");
+    assert.deepEqual(files(), []);
+  });
+
+  it("fails the post and publishes nothing when the container ends in ERROR or EXPIRED, saying what both answers were", async () => {
+    const broken = await schedule(30);
+    const expired = await schedule(30);
+    refuseUploads();
+    await tick(now + 15 * MINUTE);
+    assert.deepEqual([state(broken), state(expired)], ["processing", "processing"]);
+    Object.assign(containerOf(broken), { status_code: "ERROR", status: "Error: Media upload has failed with error code 2207026" });
+    containerOf(expired).status_code = "EXPIRED";
+    await tick(now + 16 * MINUTE);
+    assert.deepEqual([state(broken), state(expired)], ["failed", "failed"]);
+    assert.equal(
+      getPost(broken)?.error,
+      `Instagram couldn't use the video (ERROR: Error: Media upload has failed with error code 2207026), and its upload had been answered with an error (${ANSWER})`,
+    );
+    assert.match(getPost(expired)?.error ?? "", /^Instagram couldn't use the video \(EXPIRED\)/);
+    assert.ok(alerts.some((a) => a.includes(`post ${broken} failed`) && a.includes("was NOT published") && a.includes("Request processing failed")));
+    assert.deepEqual(files(), [], "both videos are deleted");
+
+    await tick(now + 30 * MINUTE, 3);
+    assert.equal(count(isPublish), 0);
+    assert.equal(mock.published().length, 0);
+    assert.equal(count(isContainer), 2, "one each: no second container");
+  });
+
+  it("keeps the post alive while the container is still IN_PROGRESS at its time, and publishes it late, once, when Instagram finishes it within the grace", async () => {
+    const id = await schedule(30);
+    refuseUploads();
+    await tick(now + 15 * MINUTE);
+    await tick(now + 30 * MINUTE);
+    assert.equal(state(id), "processing", "its time has come, and it is still waiting for Instagram");
+    assert.equal(count(isPublish), 0);
+    // Past the 30 minutes a container is given after a plain yes: this one is waited for until its time plus the grace.
+    await tick(now + 46 * MINUTE, 3);
+    assert.equal(state(id), "processing");
+    assert.deepEqual(alerts, []);
+
+    containerOf(id).status_code = "FINISHED";
+    await tick(now + 50 * MINUTE);
+    assert.equal(state(id), "published", "20 minutes late, inside the 60 minutes' grace");
+    assert.ok(said(id, "published 20 min late"));
+    assert.equal(count(isPublish), 1);
+    assert.equal(count(isContainer), 1);
+  });
+
+  it("marks it missed, publishing nothing, when the container still hasn't finished an hour after its time", async () => {
+    const id = await schedule(30);
+    refuseUploads();
+    await tick(now + 15 * MINUTE);
+    await tick(now + 89 * MINUTE);
+    assert.equal(state(id), "processing", "59 minutes late, it could still go out");
+    await tick(now + 91 * MINUTE);
+    assert.equal(state(id), "missed");
+    assert.equal(getPost(id)?.error, `Instagram was still processing the video, and its upload had been answered with an error (${ANSWER})`);
+    assert.ok(alerts.some((a) => a.includes(`post ${id} missed`) && a.includes("was NOT published")));
+    assert.deepEqual(files(), []);
+
+    containerOf(id).status_code = "FINISHED"; // whatever Instagram does now, it's too late
+    await tick(now + 2 * HOUR, 3);
+    assert.equal(count(isPublish), 0);
+    assert.equal(mock.published().length, 0);
+    assert.equal(count(isContainer), 1);
+  });
+
+  it("takes an answer that isn't a plain yes the same way", async () => {
+    const id = await schedule(30);
+    mock.state.faults.push({ when: isUpload, times: 1, raw: '{"success":false}' });
+    await tick(now + 15 * MINUTE);
+    assert.equal(state(id), "processing");
+    assert.equal(getPost(id)?.uploadError, `Instagram didn't take the video: {"success":false} (HTTP 200)`);
+    containerOf(id).status_code = "FINISHED";
+    await tick(now + 16 * MINUTE);
+    await tick(now + 30 * MINUTE);
+    assert.equal(state(id), "published");
+    assert.equal(count(isContainer), 1);
+  });
+});
+
+describe("when an upload got no answer", () => {
+  it("goes on with that container, without sending the video again, when the video got there after all", async () => {
+    const id = await schedule(30);
+    mock.state.faults.push({ when: isUpload, times: 1, loseAnswer: true }); // the file arrives; the answer doesn't
+    await tick(now + 15 * MINUTE);
+    assert.equal(state(id), "uploading", "a failure that may pass: tried again");
+    const container = containerOf(id).id;
+    await tick(now + 15 * MINUTE + 35 * SECOND);
+    assert.equal(state(id), "ready");
+    assert.ok(said(id, `container ${container}, left by an upload that didn't finish, is FINISHED`));
+    assert.equal(count(isContainer), 1);
+    assert.equal(count(isUpload), 1, "the video was sent once");
+    await tick(now + 30 * MINUTE);
+    assert.equal(state(id), "published");
+    assert.deepEqual(mock.published().map(([c]) => c), [container]);
+    assert.equal(count(isPublish), 1);
+  });
+
+  it("never publishes a container it moved on from, even when Instagram finishes that one later", async () => {
+    const id = await schedule(30);
+    mock.state.faults.push({ when: isUpload, times: 1, drop: true }); // cut off: the container is left without the video
+    await tick(now + 15 * MINUTE);
+    const first = containerOf(id).id;
+    await tick(now + 15 * MINUTE + 35 * SECOND, 2);
+    assert.equal(state(id), "ready");
+    const second = containerOf(id).id;
+    assert.notEqual(second, first);
+    assert.ok(said(id, `container ${first}, left by an upload that didn't finish, is IN_PROGRESS: sending the video again, to a new container`));
+
+    mock.state.containers[first].status_code = "FINISHED"; // Instagram finishes the first one after all
+    await tick(now + 30 * MINUTE);
+    await tick(now + 31 * MINUTE, 5, 10 * MINUTE);
+    assert.equal(state(id), "published");
+    assert.deepEqual(mock.published().map(([c]) => c), [second], "once, from the container the post holds");
+    assert.equal(count(isPublish), 1);
+  });
+
+  it("doesn't move on from the container it left until Instagram has said something about it", async () => {
+    const id = await schedule(30);
+    mock.state.faults.push({ when: isUpload, times: 1, drop: true });
+    await tick(now + 15 * MINUTE);
+    const first = containerOf(id).id;
+    // Asking about it is turned away for a while: no word on it, so no new container either.
+    mock.state.faults.push({ when: isStatus, times: 1, status: 400, error: { message: "Application request limit reached", code: 4 } });
+    await tick(now + 15 * MINUTE + 35 * SECOND);
+    assert.equal(state(id), "uploading");
+    assert.equal(count(isContainer), 1);
+    // Then Instagram says it doesn't know that container any more. That is an answer: the video goes to a new one.
+    mock.state.faults.push({ when: isStatus, times: 1, status: 400, error: { message: "Unsupported get request.", code: 100, error_subcode: 33 } });
+    await tick(now + 17 * MINUTE, 2);
+    assert.equal(state(id), "ready");
+    assert.equal(count(isContainer), 2);
+    await tick(now + 30 * MINUTE);
+    assert.equal(state(id), "published");
+    assert.notEqual(containerOf(id).id, first);
+    assert.deepEqual(mock.published().map(([c]) => c), [containerOf(id).id]);
+  });
+});
+
 describe("a reel whose time has passed", () => {
   it("still goes out when the bot comes back a little late", async () => {
     const id = await schedule(30);
@@ -471,6 +651,60 @@ describe("the schedule", () => {
     assert.match(refusal({ caption: "x", at: soon(), coverUrl: "http://a.b/c.jpg" }), /^400 coverUrl must be the https address/);
     assert.match(refusal({ caption: "x", at: soon(), aiLabel: "yes" }), /^400 aiLabel and shareToFeed are true or false/);
     assert.match(refusal("caption"), /^400 Send the post as JSON/);
+  });
+
+  it("keeps a post's meta, hands it back, and lists the posts of one source", () => {
+    const meta = { source: "factory", topic: "github:meta/astryx", keyword: "ASTRYX" };
+    const made = createPost({ caption: CAPTION, at: soon(), meta }, now);
+    assert.deepEqual(made.meta, meta, "the answer shows what was kept");
+    assert.deepEqual(getPost(made.id)?.meta, meta);
+    const other = createPost({ caption: "Scheduled by hand", at: soon(), meta: { source: "by hand", why: "a test" } }, now);
+    const plain = createPost({ caption: "No meta at all", at: soon() }, now);
+    assert.equal(getPost(plain.id)?.meta, null);
+
+    const all = allPosts();
+    assert.equal(all.length, 3);
+    assert.equal("meta" in (all.find((p) => p.id === plain.id) ?? {}), false, "a post without one shows none");
+    assert.deepEqual(
+      allPosts("factory").map((p) => [p.id, p.meta]),
+      [[made.id, meta]],
+    );
+    assert.deepEqual(
+      allPosts("by hand").map((p) => p.id),
+      [other.id],
+    );
+    assert.deepEqual(allPosts("someone else"), []);
+  });
+
+  it("still says whose a post was once it is out", async () => {
+    const meta = { source: "factory", topic: "github:meta/astryx", keyword: "ASTRYX" };
+    const id = await schedule(20, { meta });
+    await schedule(20);
+    await tick(now + 5 * MINUTE, 2);
+    await tick(now + 20 * MINUTE);
+    assert.equal(mock.published().length, 2);
+    assert.deepEqual(
+      allPosts("factory").map((p) => [p.id, p.state, p.link, p.meta]),
+      [[id, "published", getPost(id)?.permalink, meta]],
+    );
+  });
+
+  it("turns down a meta that isn't a small object of its own", () => {
+    for (const meta of ["factory", ["factory"], 5, true]) {
+      assert.match(refusal({ caption: "x", at: soon(), meta }), /^400 meta is an object of your own, like \{ "source": "factory"/, JSON.stringify(meta));
+    }
+    assert.equal(refusal({ caption: "x", at: soon(), meta: null }), "accepted", "null is no meta");
+    assert.equal(refusal({ caption: "x", at: soon(), meta: {} }), "accepted");
+
+    // 2,000 bytes as JSON is the most it may be. Counted in bytes: an "é" is two.
+    const sized = (bytes: number) => {
+      const room = bytes - Buffer.byteLength(JSON.stringify({ source: "factory", pad: "" }));
+      return { source: "factory", pad: "é".repeat(Math.floor(room / 2)) + "x".repeat(room % 2) };
+    };
+    assert.equal(Buffer.byteLength(JSON.stringify(sized(2000))), 2000);
+    assert.equal(refusal({ caption: "x", at: soon(), meta: sized(2000) }), "accepted");
+    assert.match(refusal({ caption: "x", at: soon(), meta: sized(2001) }), /^400 meta is 2001 bytes as JSON; the bot keeps 2000 at most\.$/);
+    assert.equal(allPosts().length, 3, "what was turned down is not on the schedule");
   });
 
   it("lists the posts: what is coming first, in order, then what is over", async () => {

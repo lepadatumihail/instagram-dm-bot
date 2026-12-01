@@ -3,7 +3,7 @@ import { after, afterEach, beforeEach, describe, it } from "node:test";
 import { DAY, HOUR, MINUTE } from "../src/config.ts";
 import { closeDb, commentStatus, kvGet, kvSet, openDb } from "../src/db.ts";
 import { handleWebhook } from "../src/instagram/bot.ts";
-import { GIVEAWAYS } from "../src/instagram/giveaways.ts";
+import { FILE_GIVEAWAYS } from "../src/instagram/giveaways.ts";
 import { idle, resetQueue } from "../src/instagram/queue.ts";
 import { backfill, sweep } from "../src/instagram/sweep.ts";
 import { BUTTON } from "../src/instagram/teaser.ts";
@@ -16,7 +16,7 @@ process.env.IG_GRAPH_BASE = mock.base;
 delete process.env.TELEGRAM_BOT_TOKEN;
 after(() => mock.close());
 
-mock.state.captions.M1 = "Comment GUIDE and I'll send you the guide 👇\n\nThree things I'd check first…";
+mock.state.captions.M1 = "Comment WORKFLOW and I'll send you the workflow 👇\n\nThe five steps I run first…";
 
 beforeEach(() => {
   closeDb();
@@ -30,24 +30,31 @@ afterEach(() => idle());
 
 describe("comments", () => {
   it("answers a keyword comment with one private reply that has the button", async () => {
-    assert.deepEqual(await handleWebhook(comment("C1", "Guide 🙏", { id: "U1", username: "alice" })), [
-      "teaser sent: GUIDE to @alice",
+    assert.deepEqual(await handleWebhook(comment("C1", "Workflow 🙏", { id: "U1", username: "alice" })), [
+      "teaser sent: WORKFLOW to @alice",
     ]);
     const [sent] = mock.sent();
     assert.deepEqual(sent.body.recipient, { comment_id: "C1" });
-    assert.match(sent.body.message.text, /the guide/);
-    assert.deepEqual(sent.body.message.quick_replies, [{ content_type: "text", title: BUTTON, payload: "GIVE:GUIDE" }]);
+    assert.match(sent.body.message.text, /the workflow/);
+    assert.deepEqual(sent.body.message.quick_replies, [{ content_type: "text", title: BUTTON, payload: "GIVE:WORKFLOW" }]);
     assert.equal(sent.token, "seed-token");
   });
 
   it("never answers the same comment twice (Meta retries webhooks)", async () => {
-    await handleWebhook(comment("C1", "guide", { id: "U1", username: "alice" }));
-    assert.deepEqual(await handleWebhook(comment("C1", "guide", { id: "U1", username: "alice" })), ["skipped: already answered"]);
+    await handleWebhook(comment("C1", "workflow", { id: "U1", username: "alice" }));
+    assert.deepEqual(await handleWebhook(comment("C1", "workflow", { id: "U1", username: "alice" })), ["skipped: already answered"]);
     assert.equal(mock.sent().length, 1);
   });
 
+  it("answers a comment written close to the keyword", async () => {
+    assert.deepEqual(await handleWebhook(comment("C8", "workfow pls", { id: "U8", username: "erin" })), [
+      "teaser sent: WORKFLOW to @erin",
+    ]);
+    assert.equal(mock.sent()[0].body.message.quick_replies[0].payload, "GIVE:WORKFLOW");
+  });
+
   it("only counts the keyword the reel's caption asks for", async () => {
-    // TEST is a keyword too, but this reel's caption asks for GUIDE.
+    // TEST is a keyword too, but this reel's caption asks for WORKFLOW.
     assert.deepEqual(await handleWebhook(comment("C2", "did you test it?", { id: "U2", username: "bob" })), [
       "skipped: no keyword for this reel",
     ]);
@@ -55,8 +62,8 @@ describe("comments", () => {
   });
 
   it("ignores his own comments, by id or by username", async () => {
-    assert.deepEqual(await handleWebhook(comment("C3", "GUIDE", { id: OWNER, username: "yourbrand" })), ["skipped: own comment"]);
-    assert.deepEqual(await handleWebhook(comment("C4", "GUIDE", { id: "other-id", username: "yourbrand" })), [
+    assert.deepEqual(await handleWebhook(comment("C3", "WORKFLOW", { id: OWNER, username: "yourbrand" })), ["skipped: own comment"]);
+    assert.deepEqual(await handleWebhook(comment("C4", "WORKFLOW", { id: "other-id", username: "yourbrand" })), [
       "skipped: own comment",
     ]);
     assert.equal(mock.sent().length, 0);
@@ -64,29 +71,29 @@ describe("comments", () => {
 
   it("falls back to a plain teaser if Instagram refuses the button, and remembers", async () => {
     mock.state.rejectButtonsOnPrivateReply = true;
-    assert.deepEqual(await handleWebhook(comment("C5", "guide", { id: "U5", username: "eve" })), ["teaser sent: GUIDE to @eve"]);
+    assert.deepEqual(await handleWebhook(comment("C5", "workflow", { id: "U5", username: "eve" })), ["teaser sent: WORKFLOW to @eve"]);
     const [refused, plain] = mock.sent();
     assert.ok(refused.body.message.quick_replies);
     assert.equal(plain.body.message.quick_replies, undefined);
-    assert.match(plain.body.message.text, /Reply GUIDE here/);
+    assert.match(plain.body.message.text, /Reply WORKFLOW here/);
     assert.equal(kvGet("private_reply_buttons"), "no");
 
     mock.clear();
-    await handleWebhook(comment("C6", "guide", { id: "U6", username: "frank" }));
+    await handleWebhook(comment("C6", "workflow", { id: "U6", username: "frank" }));
     assert.equal(mock.sent().length, 1);
     assert.equal(mock.sent()[0].body.message.quick_replies, undefined);
   });
 
   it("keeps a comment in line while the token is bad, and answers it once the token works", async () => {
     mock.state.expiredTokens = ["seed-token"];
-    const [result] = await handleWebhook(comment("C7", "guide", { id: "U7", username: "gina" }));
+    const [result] = await handleWebhook(comment("C7", "workflow", { id: "U7", username: "gina" }));
     assert.match(result, /^waiting: .*code 190/);
     assert.equal(commentStatus("C7"), "waiting");
 
     // The owner sets a new token. Meta sending the webhook again adds nothing:
     // the queue tries by itself once its five-minute pause is over.
     mock.state.expiredTokens = [];
-    assert.deepEqual(await handleWebhook(comment("C7", "guide", { id: "U7", username: "gina" })), ["skipped: already in line"]);
+    assert.deepEqual(await handleWebhook(comment("C7", "workflow", { id: "U7", username: "gina" })), ["skipped: already in line"]);
     assert.equal(commentStatus("C7"), "waiting");
     await runQueue(Date.now() + 6 * MINUTE);
     assert.equal(commentStatus("C7"), "sent");
@@ -97,7 +104,7 @@ describe("comments", () => {
 
 describe("public reply under the comment", () => {
   it("replies 'DM sent' with an @mention once the DM is out", async () => {
-    await handleWebhook(comment("P1", "guide", { id: "U30", username: "alice" }));
+    await handleWebhook(comment("P1", "workflow", { id: "U30", username: "alice" }));
     const [publicReply] = mock.replies();
     assert.equal(publicReply.path, "/P1/replies");
     assert.match(publicReply.body.message, /@alice/);
@@ -106,28 +113,28 @@ describe("public reply under the comment", () => {
   });
 
   it("replies under the top comment when the keyword came as a reply in a thread", async () => {
-    await handleWebhook(comment("P3", "Guide 🙏", { id: "U31", username: "bob" }, "M1", "P2"));
+    await handleWebhook(comment("P3", "Workflow 🙏", { id: "U31", username: "bob" }, "M1", "P2"));
     assert.deepEqual(mock.sent()[0].body.recipient, { comment_id: "P3" }, "the DM answers the reply itself");
     assert.equal(mock.replies()[0].path, "/P2/replies");
   });
 
   it("keeps the DM when the public reply fails", async () => {
     mock.state.rejectPublicReplies = true;
-    const [result] = await handleWebhook(comment("P4", "guide", { id: "U32", username: "cleo" }));
-    assert.match(result, /^teaser sent: GUIDE to @cleo \(no public reply: /);
+    const [result] = await handleWebhook(comment("P4", "workflow", { id: "U32", username: "cleo" }));
+    assert.match(result, /^teaser sent: WORKFLOW to @cleo \(no public reply: /);
     assert.equal(commentStatus("P4"), "sent");
   });
 
   it("says nothing in public when the DM failed", async () => {
     mock.state.expiredTokens = ["seed-token"];
-    await handleWebhook(comment("P5", "guide", { id: "U33", username: "dan" }));
+    await handleWebhook(comment("P5", "workflow", { id: "U33", username: "dan" }));
     assert.equal(mock.replies().length, 0);
   });
 
   it("can be turned off with PUBLIC_REPLIES=off", async () => {
     process.env.PUBLIC_REPLIES = "off";
-    assert.deepEqual(await handleWebhook(comment("P6", "guide", { id: "U34", username: "eli" })), [
-      "teaser sent: GUIDE to @eli",
+    assert.deepEqual(await handleWebhook(comment("P6", "workflow", { id: "U34", username: "eli" })), [
+      "teaser sent: WORKFLOW to @eli",
     ]);
     assert.equal(mock.replies().length, 0);
   });
@@ -135,38 +142,38 @@ describe("public reply under the comment", () => {
 
 describe("DMs", () => {
   it("sends the whole giveaway, in order, when the button is tapped", async () => {
-    assert.deepEqual(await handleWebhook(tap("U1", "GUIDE")), ["giveaway sent: GUIDE (button)"]);
+    assert.deepEqual(await handleWebhook(tap("U1", "WORKFLOW")), ["giveaway sent: WORKFLOW (button)"]);
     const sent = mock.sent();
-    assert.equal(sent.length, GIVEAWAYS.GUIDE.messages.length);
+    assert.equal(sent.length, FILE_GIVEAWAYS.WORKFLOW.messages.length);
     assert.deepEqual(
       sent.map((c) => c.body.message.text),
-      GIVEAWAYS.GUIDE.messages,
+      FILE_GIVEAWAYS.WORKFLOW.messages,
     );
     for (const c of sent) assert.deepEqual(c.body.recipient, { id: "U1" });
   });
 
   it("sends it once on a double tap", async () => {
-    await handleWebhook(tap("U1", "GUIDE"));
-    assert.deepEqual(await handleWebhook(tap("U1", "GUIDE")), ["skipped: already sent or on its way"]);
+    await handleWebhook(tap("U1", "WORKFLOW"));
+    assert.deepEqual(await handleWebhook(tap("U1", "WORKFLOW")), ["skipped: already sent or on its way"]);
   });
 
   it("answers a DM that is just a keyword, and leaves anything longer for a human", async () => {
-    assert.deepEqual(await handleWebhook(dm("U2", { text: "guide!" })), ["giveaway sent: GUIDE (keyword)"]);
-    assert.deepEqual(await handleWebhook(dm("U3", { text: "I love the guide reel" })), ["skipped: not a keyword"]);
+    assert.deepEqual(await handleWebhook(dm("U2", { text: "workflow!" })), ["giveaway sent: WORKFLOW (keyword)"]);
+    assert.deepEqual(await handleWebhook(dm("U3", { text: "I love the workflow reel" })), ["skipped: not a keyword"]);
     assert.deepEqual(await handleWebhook(dm("U4", { text: "hey, can we talk about a website?" })), ["skipped: not a keyword"]);
   });
 
   it("ignores the echoes of its own messages", async () => {
-    assert.deepEqual(await handleWebhook(dm(OWNER, { text: "GUIDE", is_echo: true })), ["skipped: own message"]);
+    assert.deepEqual(await handleWebhook(dm(OWNER, { text: "WORKFLOW", is_echo: true })), ["skipped: own message"]);
     assert.equal(mock.sent().length, 0);
   });
 
   it("handles the dashboard's test format (a DM inside 'changes')", async () => {
     const payload = {
       object: "instagram",
-      entry: [{ id: OWNER, changes: [{ field: "messages", value: { sender: { id: "U8" }, recipient: { id: OWNER }, message: { mid: "x", text: "GUIDE" } } }] }],
+      entry: [{ id: OWNER, changes: [{ field: "messages", value: { sender: { id: "U8" }, recipient: { id: OWNER }, message: { mid: "x", text: "WORKFLOW" } } }] }],
     };
-    assert.deepEqual(await handleWebhook(payload), ["giveaway sent: GUIDE (keyword)"]);
+    assert.deepEqual(await handleWebhook(payload), ["giveaway sent: WORKFLOW (keyword)"]);
   });
 });
 
@@ -237,8 +244,8 @@ describe("system-user token (Meta's Unified login)", () => {
     process.env.IG_ACCESS_TOKEN = "EAAsystemusertoken";
     process.env.IG_USER_ID = OWNER;
     try {
-      assert.deepEqual(await handleWebhook(comment("S1", "guide", { id: "U20", username: "sam" })), [
-        "teaser sent: GUIDE to @sam",
+      assert.deepEqual(await handleWebhook(comment("S1", "workflow", { id: "U20", username: "sam" })), [
+        "teaser sent: WORKFLOW to @sam",
       ]);
       const [sent] = mock.sent();
       assert.equal(sent.path, `/${OWNER}/messages`);
@@ -266,7 +273,7 @@ describe("token", () => {
     assert.equal(currentToken(), "refreshed-token");
     assert.ok(Number(kvGet("token_expires")) > Date.now() + 59 * DAY);
 
-    await handleWebhook(dm("U9", { text: "guide" }));
+    await handleWebhook(dm("U9", { text: "workflow" }));
     assert.equal(mock.sent()[0].token, "refreshed-token");
 
     process.env.IG_ACCESS_TOKEN = "new-seed";

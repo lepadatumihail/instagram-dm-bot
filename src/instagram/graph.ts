@@ -41,6 +41,8 @@ export class GraphError extends Error {
   maybeSent = false;
   /** Minutes until Meta expects to lift a rate limit, when its usage header says so. */
   regainMinutes = 0;
+  /** Meta's usage headers on the answer, as they came, for the log: which limit a "slow down" was about. */
+  usage = "";
 
   constructor(message: string, status: number, code?: number, subcode?: number) {
     super(message);
@@ -86,6 +88,37 @@ export function failureKind(e: unknown): Failure {
   }
   if (e.transient || code === 1 || code === 2 || status === 0 || status >= 500) return "retry";
   return "permanent";
+}
+
+/** A block on the account, not a rate limit that passes in minutes: worth saying at once. */
+export function accountBlocked(e: unknown): boolean {
+  return e instanceof GraphError && (e.code === 341 || e.code === 368 || ACCOUNT_BLOCKED.has(e.subcode ?? 0));
+}
+
+/**
+ * A rate limit proper: Meta says the app (or the account) is sending too much
+ * (codes 4, 17, 32, 613, the 80000s, HTTP 429). That is never about the one
+ * message, unlike a block (9, 341, 368, the blocked subcodes), which can be
+ * about what the message says.
+ */
+export function rateLimited(e: unknown): boolean {
+  if (!(e instanceof GraphError) || failureKind(e) !== "limit") return false;
+  const code = e.code ?? 0;
+  return e.status === 429 || code === 4 || code === 17 || code === 32 || code === 613 || (code >= 80000 && code <= 80014);
+}
+
+/**
+ * Instagram won't take a private reply here, and a later try doesn't change that:
+ * - "The comment is invalid for a private reply" (100/2534025). On the live bot
+ *   (17-25 Nov 2026) all five comments that got it got it on every try, and four
+ *   came from someone who already had a teaser from the bot.
+ * - "The requested user cannot be found" (100/2534014): the person can't be
+ *   messaged by the account (their message settings, a teen account, an account
+ *   gone). On 29 Nov 2026, 16 HOUSE comments got it, each on all three tries,
+ *   ten minutes and an hour apart; none got through.
+ */
+export function noPrivateReply(e: unknown): boolean {
+  return e instanceof GraphError && e.code === 100 && (e.subcode === 2534025 || e.subcode === 2534014);
 }
 
 /** A failure in one line, for the log and the alerts. */
@@ -151,6 +184,11 @@ async function request<T>(method: "GET" | "POST", pathOrUrl: string, options: Op
     const error = new GraphError(e.message ?? `HTTP ${response.status}`, response.status, e.code, e.error_subcode);
     error.transient = e.is_transient === true;
     error.regainMinutes = regainMinutes(response.headers);
+    error.usage = ["x-app-usage", "x-business-use-case-usage"]
+      .map((name) => [name, response.headers.get(name)])
+      .filter(([, value]) => value)
+      .map(([name, value]) => `${name}: ${value}`)
+      .join("; ");
     // A 5xx without Meta's own error in it came from something on the way, which can't say what happened behind it.
     error.maybeSent = response.status >= 500 && !data?.error;
     throw error;
@@ -310,6 +348,11 @@ export async function getPermalink(mediaId: string): Promise<string> {
  * disk as a stream with its length announced up front, which is how Meta's
  * example sends it: the whole file never sits in memory. (fetch can't do
  * that: given a file it reads all of it first.)
+ *
+ * Anything but a 2xx with "success": true throws. That isn't the last word on
+ * the video: on 20 Nov 2026 this host refused every upload with HTTP 400 and
+ * Instagram processed the files all the same, so posts.ts asks the
+ * container's status before it believes a refusal.
  */
 export async function sendVideo(uri: string, file: string, size: number): Promise<void> {
   const token = currentToken();

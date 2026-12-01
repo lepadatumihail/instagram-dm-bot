@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { after, beforeEach, describe, it } from "node:test";
 import { createApp } from "../src/app.ts";
 import { closeDb, getPost, openDb } from "../src/db.ts";
-import { allPosts } from "../src/instagram/posts.ts";
+import { allPosts, createPost } from "../src/instagram/posts.ts";
 import { startMockGraph } from "./mock-graph.ts";
 
 /** scripts/post-reel.mjs, run as a person would: against the bot's /admin API, and straight against the (stand-in) Graph API. */
@@ -115,6 +115,17 @@ describe("post-reel.mjs through the bot", () => {
     assert.match((await viaBot(["list"])).out, /cancelled/);
   });
 
+  it("lists a post's topic when whoever scheduled it gave one", async () => {
+    createPost({ caption: "A reel the routine made.", at: "2031-07-02T16:30:00Z", meta: { source: "factory", topic: "github:meta/astryx", keyword: "ASTRYX" } });
+    createPost({ caption: "A reel scheduled by hand.", at: "2031-07-03T16:30:00Z" });
+    createPost({ caption: "A reel with a meta that names no topic.", at: "2031-07-04T16:30:00Z", meta: { source: "factory" } });
+    const { code, out } = await viaBot(["list"]);
+    assert.equal(code, 0, out);
+    assert.match(out, /^     A reel the routine made\.\n     topic: github:meta\/astryx \(factory, keyword ASTRYX\)\n     video: not uploaded yet;/m);
+    assert.match(out, /^     A reel scheduled by hand\.\n     video: not uploaded yet;/m, "nothing more for a post without one");
+    assert.equal(out.match(/topic:/g)?.length, 1);
+  });
+
   it("takes the post back when the video doesn't get through, so nothing half-made stays on the schedule", async () => {
     const notAVideo = join(dir, "page.html");
     writeFileSync(notAVideo, "<html>this is not a video</html>");
@@ -155,6 +166,36 @@ describe("post-reel.mjs straight to Instagram", () => {
     assert.match((await direct(["publish", "--container", "CONT1"])).out, /container CONT1 is already published\. Nothing sent\./);
     assert.equal(mock.published().length, 1);
     for (const run of [up, out]) assert.ok(!run.out.includes("secret-token-do-not-print"));
+  });
+
+  it("doesn't stop at a refused upload: the container's status decides, as on 20 Nov 2026", async () => {
+    // What rupload.facebook.com answered every upload with that day. `then` is what the container did afterwards.
+    const REFUSAL = '{"debug_info":{"retriable":false,"type":"ProcessingFailedError","message":"Request processing failed"}}';
+    const refuseUploads = (then: { status_code: string; status?: string }) =>
+      mock.state.faults.push({
+        when: (c) => {
+          const upload = c.path.match(/^\/upload\/(\w+)$/);
+          if (upload) Object.assign(mock.state.containers[upload[1]], then);
+          return Boolean(upload);
+        },
+        status: 400,
+        raw: REFUSAL,
+      });
+
+    refuseUploads({ status_code: "FINISHED" });
+    const up = await direct(["upload", "--video", video, "--caption-file", captionFile]);
+    assert.equal(up.code, 0, up.out);
+    assert.match(up.out, /^container CONT1: the upload was answered with HTTP 400, \{"debug_info".*"ProcessingFailedError".*\}\. Waiting for the container's own status…$/m);
+    assert.match(up.out, /^container CONT1: FINISHED, ready to publish/m);
+    assert.match(up.out, /^The upload answer was an error, so after publishing check the live video/m);
+    assert.equal(mock.calls.filter((c) => c.path.startsWith("/upload/")).length, 1, "the video was sent once");
+
+    mock.reset();
+    refuseUploads({ status_code: "ERROR", status: "Error: Media upload has failed with error code 2207026" });
+    const broken = await direct(["upload", "--video", video, "--caption-file", captionFile]);
+    assert.equal(broken.code, 1, broken.out);
+    assert.match(broken.out, /^container CONT1: ERROR, Error: Media upload has failed with error code 2207026; the upload answer was HTTP 400, .*Request processing failed/m);
+    for (const { out } of [up, broken]) assert.ok(!out.includes("secret-token-do-not-print"), out);
   });
 
   it("puts the AI label on only when asked", async () => {

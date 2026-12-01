@@ -4,6 +4,7 @@ import { alert } from "./alert.ts";
 import { config } from "./config.ts";
 import { stats } from "./db.ts";
 import { handleWebhook } from "./instagram/bot.ts";
+import { listGiveaways, putGiveaway, removeGiveaway } from "./instagram/giveaways.ts";
 import { allPosts, cancelPost, createPost, Refused, saveVideo } from "./instagram/posts.ts";
 import { queueState, requeue } from "./instagram/queue.ts";
 import { validSignature } from "./instagram/signature.ts";
@@ -24,6 +25,10 @@ import { privacyPage } from "./privacy.ts";
  *   POST   /admin/posts            schedule one, from JSON  (ADMIN_KEY)
  *   PUT    /admin/posts/:id/video  its video, as the body   (ADMIN_KEY)
  *   DELETE /admin/posts/:id        cancel it                (ADMIN_KEY)
+ *   GET    /admin/giveaways           every keyword, and where it comes from   (ADMIN_KEY)
+ *   PUT    /admin/giveaways/:keyword  add a keyword while the bot runs, or
+ *                                     replace what it sends, from JSON         (ADMIN_KEY)
+ *   DELETE /admin/giveaways/:keyword  remove one that was added that way       (ADMIN_KEY)
  */
 
 const MAX_BODY = 1024 * 1024;
@@ -99,16 +104,10 @@ async function route(req: IncomingMessage, res: ServerResponse, options: Options
       const back = requeue(days);
       return json(res, { count: back.length, requeued: back });
     }
-    if (path === "/admin/posts" && req.method === "GET") return json(res, allPosts());
+    // ?source=factory: only the posts whose meta names that source.
+    if (path === "/admin/posts" && req.method === "GET") return json(res, allPosts(url.searchParams.get("source") || undefined));
     if (path === "/admin/posts" && req.method === "POST") {
-      const body = await readBody(req);
-      if (!body) throw new Refused(413, "That is too much for a post: the video goes in a call of its own.");
-      let input: unknown;
-      try {
-        input = JSON.parse(body.toString("utf8"));
-      } catch {
-        throw new Refused(400, "Send the post as JSON: { caption, at, … }.");
-      }
+      const input = await readJson(req, "That is too much for a post: the video goes in a call of its own.", "Send the post as JSON: { caption, at, … }.");
       return json(res, createPost(input), 201);
     }
     const post = path.match(/^\/admin\/posts\/(\d+)(\/video)?$/);
@@ -117,6 +116,22 @@ async function route(req: IncomingMessage, res: ServerResponse, options: Options
       return json(res, await saveVideo(Number(post[1]), req, Number.isNaN(declared) ? undefined : declared));
     }
     if (post && !post[2] && req.method === "DELETE") return json(res, cancelPost(Number(post[1])));
+
+    // ?full=1: with the messages themselves, not only their sizes.
+    if (path === "/admin/giveaways" && req.method === "GET") return json(res, listGiveaways(["1", "true"].includes(url.searchParams.get("full") ?? "")));
+    const giveaway = path.match(/^\/admin\/giveaways\/([^/]+)$/);
+    if (giveaway && req.method === "PUT") {
+      const input = await readJson(req, "That is too much for a giveaway: a DM is 1,000 bytes.", "Send the giveaway as JSON: { promise, messages }.");
+      const saved = putGiveaway(decoded(giveaway[1]), input);
+      // What the bot says to people has changed: the log keeps who changed it and how big it is, not the text.
+      console.log(`giveaways: ${saved.keyword} ${saved.replaced ? "replaced" : "added"} by "${saved.source.replace(/\s+/g, " ")}", ${saved.bytes.length === 1 ? "one message" : `${saved.bytes.length} messages`} of ${saved.bytes.join(" + ")} bytes`);
+      return json(res, saved, saved.replaced ? 200 : 201);
+    }
+    if (giveaway && req.method === "DELETE") {
+      const gone = removeGiveaway(decoded(giveaway[1]));
+      console.log(`giveaways: ${gone.keyword} removed`);
+      return json(res, gone);
+    }
   }
 
   send(res, 404, "not found");
@@ -161,6 +176,26 @@ function authorized(req: IncomingMessage): boolean {
 function header(req: IncomingMessage, name: string): string | null {
   const value = req.headers[name];
   return (Array.isArray(value) ? value[0] : value) ?? null;
+}
+
+/** A part of the address as it was meant: "%41" is "A". What can't be decoded stays as it came, and is turned down as that. */
+function decoded(part: string): string {
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    return part;
+  }
+}
+
+/** The JSON a request came with. Too much of it, or something that isn't JSON, is turned down with the sentence given. */
+async function readJson(req: IncomingMessage, tooMuch: string, notJson: string): Promise<unknown> {
+  const body = await readBody(req);
+  if (!body) throw new Refused(413, tooMuch);
+  try {
+    return JSON.parse(body.toString("utf8"));
+  } catch {
+    throw new Refused(400, notJson);
+  }
 }
 
 async function readBody(req: IncomingMessage): Promise<Buffer | null> {

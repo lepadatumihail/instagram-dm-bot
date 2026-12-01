@@ -46,7 +46,7 @@ export function privacyPage(contactEmail: string): string {
 <p>This covers the automatic messages sent by ${account}${owner}.</p>
 
 <h2>What happens</h2>
-<p>When you comment a keyword under one of my posts (for example GUIDE), or send me that keyword in a direct message, a small program sends you the link or guide the post promised, through Instagram's official messaging API.</p>
+<p>When you comment a keyword under one of my posts (for example WORKFLOW), or send me that keyword in a direct message, a small program sends you the link or guide the post promised, through Instagram's official messaging API.</p>
 
 <h2>What it uses</h2>
 <p>Your Instagram username, the ID Instagram gives you in our chat, the text of your comment or message, and the time. It uses them only to work out what you asked for and to send it.</p>

@@ -93,6 +93,18 @@ export const config = {
   get publicRepliesPerHour() {
     return Math.floor(number("PUBLIC_REPLIES_PER_HOUR", 0));
   },
+  /**
+   * Busy mode: with more than this many comments in line, a comment's private
+   * reply is the giveaway itself, not the teaser with its button (queue.ts says
+   * why). 0 means always. Unset, empty or not a number means never: the teaser
+   * and the button, as usual.
+   */
+  get giveawayInReplyAbove(): number | undefined {
+    const value = process.env.GIVEAWAY_IN_REPLY_ABOVE?.trim();
+    if (!value) return undefined;
+    const above = Number(value);
+    return Number.isFinite(above) && above >= 0 ? Math.floor(above) : undefined;
+  },
   /** Where the videos of scheduled reels wait: a "posts" folder next to the database, unless POSTS_DIR says otherwise. */
   get postsDir() {
     return process.env.POSTS_DIR || join(dirname(this.dbPath), "posts");

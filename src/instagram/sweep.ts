@@ -2,9 +2,9 @@ import { alert } from "../alert.ts";
 import { DAY, HOUR, MINUTE } from "../config.ts";
 import { commentStatus, kvGet, kvSet } from "../db.ts";
 import { ownAccount, rememberCaption } from "./bot.ts";
-import { KEYWORDS } from "./giveaways.ts";
+import { knownKeywords } from "./giveaways.ts";
 import { type Media, commentPages, listMedia } from "./graph.ts";
-import { captionKeywords, mentions, parseTime } from "./match.ts";
+import { captionKeywords, keywordIn, parseTime } from "./match.ts";
 import { answerComment, REPLY_WINDOW } from "./queue.ts";
 
 /**
@@ -60,11 +60,13 @@ type Account = { id: string; username: string };
 /** The latest posts that have comments and whose caption asks for a keyword. */
 async function keywordPosts(maxAge: number, now: number): Promise<KeywordPost[]> {
   const posts: KeywordPost[] = [];
-  for (const post of await listMedia(POSTS)) {
+  const media = await listMedia(POSTS);
+  const known = knownKeywords();
+  for (const post of media) {
     if (now - parseTime(post.timestamp ?? "") > maxAge) continue;
     if (post.comments_count === 0) continue;
-    const keywords = captionKeywords(post.caption ?? "", KEYWORDS);
-    rememberCaption(post.id, keywords, now);
+    const keywords = captionKeywords(post.caption ?? "", known);
+    rememberCaption(post.id, post.caption ?? "", now);
     if (keywords.length > 0) posts.push({ post, keywords });
   }
   return posts;
@@ -97,7 +99,7 @@ async function readPost(
         if (!(time >= since) || now - time > REPLY_WINDOW) continue;
         const username = c.from?.username ?? c.username ?? "";
         if ((own.id && c.from?.id === own.id) || (own.username && username === own.username)) continue;
-        const keyword = keywords.find((k) => mentions(c.text ?? "", k));
+        const keyword = keywordIn(c.text ?? "", keywords);
         // A comment the bot has seen before is in line, answered or given up: nothing to add.
         if (!keyword || commentStatus(c.id) !== undefined) continue;
         pending.push({

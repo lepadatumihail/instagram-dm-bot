@@ -1,11 +1,12 @@
 import { kvGet, kvSet, noteCall } from "../db.ts";
-import { GIVEAWAYS } from "./giveaways.ts";
+import { giveawayFor, MAX_MESSAGE_BYTES } from "./giveaways.ts";
 import { failureKind, GraphError, sendMessage } from "./graph.ts";
 import { payloadFor } from "./match.ts";
 
 /**
  * What a commenter sees: the teaser DM with its button, and the public "DM
  * sent" reply under their comment. bot.ts explains the flow they belong to.
+ * In busy mode (queue.ts) the private reply is the giveaway itself instead.
  */
 
 /** A few wordings, so a reel's thread isn't the same line twenty times (Instagram frowns on that). */
@@ -26,12 +27,37 @@ export function publicReplyText(username: string, commentId: string): string {
 
 export const BUTTON = "Send it over 👇";
 
+const hello = (keyword: string) => `Hey! You commented ${keyword} on my reel 🙌`;
+
 export function teaser(keyword: string, withButton: boolean): string {
-  const promise = GIVEAWAYS[keyword]?.promise ?? "the link";
-  const hello = `Hey! You commented ${keyword} on my reel 🙌`;
+  const promise = giveawayFor(keyword)?.promise ?? "the link";
   return withButton
-    ? `${hello}\n\nTap the button below and I'll send you ${promise}.\n\n(No button? Just reply ${keyword}.)`
-    : `${hello}\n\nReply ${keyword} here and I'll send you ${promise}.`;
+    ? `${hello(keyword)}\n\nTap the button below and I'll send you ${promise}.\n\n(No button? Just reply ${keyword}.)`
+    : `${hello(keyword)}\n\nReply ${keyword} here and I'll send you ${promise}.`;
+}
+
+/**
+ * A line of your own under a one-message giveaway, when it still fits in one
+ * DM: GROUP_LINE, like an invitation to your group. Unset (or "off"): none.
+ */
+export function withGroupLine(text: string): string {
+  const line = process.env.GROUP_LINE?.trim();
+  if (!line || line === "off") return text;
+  const added = `${text}\n\n${line}`;
+  return Buffer.byteLength(added, "utf8") <= MAX_MESSAGE_BYTES ? added : text;
+}
+
+/**
+ * The giveaway as a comment's private reply, for busy mode: the same greeting
+ * as the teaser's when it fits, then the giveaway word for word. Undefined
+ * when the giveaway is more than one message: a private reply is one.
+ */
+export function giveawayAsReply(keyword: string): string | undefined {
+  const messages = giveawayFor(keyword)?.messages;
+  if (messages?.length !== 1) return undefined;
+  const body = withGroupLine(messages[0]);
+  const greeted = `${hello(keyword)}\n\n${body}`;
+  return Buffer.byteLength(greeted, "utf8") <= MAX_MESSAGE_BYTES ? greeted : body;
 }
 
 /**

@@ -8,7 +8,7 @@ const mock = await startMockGraph();
 process.env.IG_GRAPH_BASE = mock.base;
 after(() => mock.close());
 
-mock.state.captions.M1 = "Comment GUIDE and I'll send you the repo";
+mock.state.captions.M1 = "Comment WORKFLOW and I'll send you the repo";
 
 beforeEach(() => {
   closeDb();
@@ -68,7 +68,7 @@ describe("what a failure means", () => {
 describe("calls", () => {
   it("tries a read again when Instagram fails for a moment", async () => {
     mock.state.faults.push({ when: reads, times: 1, status: 500, error: { code: 2 } });
-    assert.match(await getCaption("M1"), /GUIDE/);
+    assert.match(await getCaption("M1"), /WORKFLOW/);
     assert.equal(mock.calls.length, 2);
   });
 

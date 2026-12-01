@@ -3,15 +3,15 @@ import { config, HOUR } from "./config.ts";
 /**
  * Logs a failure and tells you on Telegram when TELEGRAM_BOT_TOKEN and
  * TELEGRAM_CHAT_ID are set. One Telegram
- * message per kind of failure per hour, so an expired token doesn't send one
- * alert per comment.
+ * message per kind of failure per hour (or per `every`), so an expired token
+ * doesn't send one alert per comment.
  */
 const lastSent = new Map<string, number>();
 
-export async function alert(kind: string, text: string): Promise<void> {
+export async function alert(kind: string, text: string, every = HOUR): Promise<void> {
   console.error(`[${kind}] ${text}`);
   const now = Date.now();
-  if (now - (lastSent.get(kind) ?? 0) < HOUR) return;
+  if (now - (lastSent.get(kind) ?? 0) < every) return;
   lastSent.set(kind, now);
   if (!config.telegramToken || !config.telegramChatId) return;
 

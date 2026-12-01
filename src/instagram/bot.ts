@@ -1,9 +1,9 @@
 import { alert } from "../alert.ts";
 import { MINUTE } from "../config.ts";
 import { firstTime, kvGet, kvSet } from "../db.ts";
-import { KEYWORDS } from "./giveaways.ts";
+import { knownKeywords } from "./giveaways.ts";
 import { describe, getCaption, getMe } from "./graph.ts";
-import { captionKeywords, exactKeyword, keywordFromPayload, mentions } from "./match.ts";
+import { captionKeywords, keywordFromPayload, keywordIn, soleKeyword } from "./match.ts";
 import { answerComment, deliver } from "./queue.ts";
 
 /**
@@ -21,7 +21,7 @@ import { answerComment, deliver } from "./queue.ts";
  *    up to 1,000 bytes as it takes.
  *
  * The button (a quick reply) doesn't show on Instagram on a computer, so the
- * teaser also says "Just reply GUIDE", and a DM that is only a keyword gets
+ * teaser also says "Just reply WORKFLOW", and a DM that is only a keyword gets
  * its giveaway as well. Any other message is left for you.
  *
  * This file reads what comes in and decides what deserves an answer. It sends
@@ -31,28 +31,34 @@ import { answerComment, deliver } from "./queue.ts";
 
 const CAPTION_TTL = 10 * MINUTE;
 
-const captions = new Map<string, { keywords: Promise<string[]>; at: number }>();
+const captions = new Map<string, { caption: Promise<string>; at: number }>();
 
-/** Saves a reel's keywords when the caption is already at hand (the sweep lists captions). */
-export function rememberCaption(mediaId: string, keywords: string[], now = Date.now()): void {
-  captions.set(mediaId, { keywords: Promise.resolve(keywords), at: now });
+/** Saves a reel's caption when it is already at hand (the sweep lists captions). */
+export function rememberCaption(mediaId: string, caption: string, now = Date.now()): void {
+  captions.set(mediaId, { caption: Promise.resolve(caption), at: now });
 }
 
 /**
- * The keywords a reel's caption asks for, looked up at most every ten minutes.
- * What's kept is the lookup itself, so a hundred comments arriving together
- * on one reel share a single call instead of making one each.
+ * The keywords a reel's caption asks for. The caption is looked up at most
+ * every ten minutes, and what's kept is the lookup itself, so a hundred
+ * comments arriving together on one reel share a single call instead of
+ * making one each. The keywords are read off the caption every time, against
+ * the keywords known at that moment: one added through /admin/giveaways a
+ * second ago counts for the next comment, and one removed no longer does.
  */
 export function reelKeywords(mediaId: string, now = Date.now()): Promise<string[]> {
   const cached = captions.get(mediaId);
-  if (cached && now - cached.at < CAPTION_TTL) return cached.keywords;
-  const keywords = getCaption(mediaId).then((caption) => captionKeywords(caption, KEYWORDS));
-  captions.set(mediaId, { keywords, at: now });
-  // A lookup that failed isn't kept: the next comment asks again.
-  keywords.catch(() => {
-    if (captions.get(mediaId)?.keywords === keywords) captions.delete(mediaId);
-  });
-  return keywords;
+  let caption = cached && now - cached.at < CAPTION_TTL ? cached.caption : undefined;
+  if (!caption) {
+    const lookup = getCaption(mediaId);
+    captions.set(mediaId, { caption: lookup, at: now });
+    // A lookup that failed isn't kept: the next comment asks again.
+    lookup.catch(() => {
+      if (captions.get(mediaId)?.caption === lookup) captions.delete(mediaId);
+    });
+    caption = lookup;
+  }
+  return caption.then((text) => captionKeywords(text, knownKeywords()));
 }
 
 let asking: Promise<{ id: string; username: string }> | undefined;
@@ -98,7 +104,7 @@ export async function handleComment(ownerId: string, value: CommentValue): Promi
   const text = value.text ?? "";
   if (!commentId || !mediaId || !text) return "skipped: not a text comment";
   if (await isOwner(ownerId, value.from)) return "skipped: own comment";
-  const keyword = (await reelKeywords(mediaId)).find((k) => mentions(text, k));
+  const keyword = keywordIn(text, await reelKeywords(mediaId));
   if (!keyword) return "skipped: no keyword for this reel";
   return answerComment({ commentId, mediaId, username: value.from?.username ?? "", keyword, parentId: value.parent_id });
 }
@@ -114,8 +120,9 @@ export async function handleMessaging(ownerId: string, event: MessagingEvent): P
   const userId = event.sender?.id;
   if (!userId || userId === ownerId || event.message?.is_echo) return "skipped: own message";
   if (event.message?.is_deleted) return "skipped: deleted";
-  const tapped = keywordFromPayload(event.message?.quick_reply?.payload ?? event.postback?.payload, KEYWORDS);
-  const keyword = tapped ?? exactKeyword(event.message?.text ?? "", KEYWORDS);
+  const known = knownKeywords();
+  const tapped = keywordFromPayload(event.message?.quick_reply?.payload ?? event.postback?.payload, known);
+  const keyword = tapped ?? soleKeyword(event.message?.text ?? "", known);
   if (!keyword) return "skipped: not a keyword";
   // Meta delivers a webhook again when it didn't get its 200, hours later if need be: a message counts the first time only.
   const mid = event.message?.mid ?? event.postback?.mid;

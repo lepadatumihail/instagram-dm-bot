@@ -5,6 +5,7 @@ import {
   type QueuedComment,
   type QueuedDelivery,
   type Requeued,
+  answeredSince,
   callsSince,
   claimComments,
   claimDeliveries,
@@ -12,15 +13,18 @@ import {
   failCutOffDeliveries,
   inLine,
   noteCall,
+  oldestInLine,
+  otherTeaser,
   queueComment,
   queueDelivery,
+  recordDelivery,
   requeueFailed,
   settleComment,
   settleDelivery,
 } from "../db.ts";
-import { GIVEAWAYS } from "./giveaways.ts";
-import { describe, failureKind, GraphError, replyToComment, sendMessage } from "./graph.ts";
-import { publicReplyText, sendTeaser } from "./teaser.ts";
+import { giveawayFor } from "./giveaways.ts";
+import { accountBlocked, describe, failureKind, GraphError, noPrivateReply, rateLimited, replyToComment, sendMessage } from "./graph.ts";
+import { giveawayAsReply, publicReplyText, sendTeaser, withGroupLine } from "./teaser.ts";
 
 /**
  * Sends what's in line. The line is in the database (db.ts): bot.ts and the
@@ -42,8 +46,23 @@ import { publicReplyText, sendTeaser } from "./teaser.ts";
  *   a gate shuts and nothing passes for a while. The message goes back in
  *   line, and when the gate opens a single message tests the water before
  *   the rest follow. See setback().
+ * - Meta's own limit on the app can be far below the 750 private replies an
+ *   hour: on 29 Nov 2026, with the HOUSE reel taking off, "Application request
+ *   limit reached" (code 4, its usage header at 100% of the app's time with a
+ *   fifth of its calls) let about 40 DMs an hour through, against 100 keyword
+ *   comments an hour. Busy mode (GIVEAWAY_IN_REPLY_ABOVE) makes each of those
+ *   calls count: with more than that many comments in line, the private reply
+ *   is the giveaway itself, so a commenter costs one call, not two when they
+ *   tap, and everyone answered gets what they asked for.
  * - A message Meta refuses outright gets a strike. A teaser is given up at
  *   the third (ten minutes and then an hour apart), a giveaway at the first.
+ *   A teaser Instagram won't take a private reply for (100/2534025, the
+ *   comment; 100/2534014, the person) is given up at the first too, and only
+ *   the log hears of it: nothing would help.
+ * - Someone who comments the keyword again within an hour of their teaser
+ *   (impatient, the DM sat in their requests) gets no second one, and no
+ *   second "DM sent" under the comment: the first is at the top of their
+ *   DMs. A day later a second teaser is a reminder, and it goes out.
  * - A call that got no answer may have arrived all the same. A teaser is
  *   tried again, ten minutes and then an hour later (Instagram allows one
  *   private reply per comment, so a second shouldn't arrive), six times at
@@ -68,6 +87,20 @@ const MAX_ATTEMPTS = 50;
 const REFUSAL_STREAK = 10;
 /** After Instagram turns a public reply down with "slow down", none are tried for this long. DMs carry on. */
 const PUBLIC_REPLY_REST = HOUR;
+/** A second comment with the same keyword this soon after the person's teaser gets no teaser of its own. */
+const REPEAT_WINDOW = HOUR;
+/**
+ * A "slow down" goes to Telegram when a gate has had to shut this many times
+ * in a row. Before that it's only logged: on 24-25 Nov 2026 the live bot got
+ * twelve, each over within minutes, and the alerts said nothing to act on.
+ */
+const SLOW_DOWN_ALERT_AT = 3;
+/**
+ * And then at most this often: on 29 Nov 2026 a reel that took off kept Meta's
+ * limit hit all day, and an alert an hour only said so again. Each one says
+ * how fast the line moves and how long the oldest comment has waited.
+ */
+const SLOW_DOWN_ALERT_EVERY = 6 * HOUR;
 
 /**
  * A gate shuts when a send fails for a reason that isn't about the one
@@ -113,7 +146,8 @@ const clock = () => Date.now() + ahead;
 export function answerComment(job: CommentJob): Promise<string> {
   if (queueComment(job, clock())) return queued(`comment ${job.commentId}`);
   const status = commentStatus(job.commentId);
-  return Promise.resolve(`skipped: already ${status === "sent" ? "answered" : status === "failed" ? "given up" : "in line"}`);
+  const word = { sent: "answered", failed: "given up", skipped: "skipped as a repeat" }[status ?? ""] ?? "in line";
+  return Promise.resolve(`skipped: already ${word}`);
 }
 
 /** Puts a giveaway in line and reports how its first try went. */
@@ -259,7 +293,21 @@ function passed(g: Gate, now: number): void {
   if (now >= g.until) g.strikes = 0;
 }
 
-const span = (ms: number) => (ms < MINUTE ? `${Math.round(ms / SECOND)} s` : `${Math.round(ms / MINUTE)} min`);
+const span = (ms: number) => (ms < MINUTE ? `${Math.round(ms / SECOND)} s` : ms < 2 * HOUR ? `${Math.round(ms / MINUTE)} min` : `${Math.round(ms / HOUR)} h`);
+
+/** How fast the line of comments moves, for an alert about a limit that won't go away. */
+function pace(now: number): string {
+  const oldest = oldestInLine();
+  const waited = oldest === undefined ? "" : `, the oldest for ${span(now - oldest)}`;
+  const busy = config.giveawayInReplyAbove;
+  const mode =
+    busy === undefined
+      ? " Busy mode (GIVEAWAY_IN_REPLY_ABOVE) would put the giveaway in the reply itself: one call per comment."
+      : inLine().comments > busy
+        ? " Busy mode is on: each reply is the giveaway itself."
+        : "";
+  return `In the last hour ${answeredSince(now - HOUR)} comments were answered; ${inLine().comments} are waiting${waited}.${mode}`;
+}
 
 /**
  * A send failed. Is that about this one message, or about the line? Returns
@@ -276,9 +324,13 @@ const span = (ms: number) => (ms < MINUTE ? `${Math.round(ms / SECOND)} s` : `${
  *     "slow down": that kind of message, for five minutes, doubling to an
  *     hour, or for as long as Meta's usage header says.
  *   The message comes due after the gate opens, later each time it fails
- *   (retries after 5 s, 15 s, 45 s… up to 10 minutes; after "slow down" 5, 15,
- *   45 minutes… up to 12 hours). So another message tests the water first,
- *   and a message that is itself the trouble gets out of the others' way.
+ *   (retries after 5 s, 15 s, 45 s… up to 10 minutes; after a block such as
+ *   368, 5, 15, 45 minutes… up to 12 hours). So another message tests the
+ *   water first, and a message that is itself the trouble gets out of the
+ *   others' way. A rate limit proper (code 4, 613…) is never about the
+ *   message, so that one keeps its place: due seconds after the gate opens,
+ *   a minute at most. (Until 29 Nov 2026 it got the hours too, and a giveaway
+ *   someone tapped for at 10:15 was due at 23:16.)
  * - A call that got no answer may have arrived all the same, so it is a
  *   strike as well, with a strike's long wait: nothing is sent again on a
  *   guess in a hurry, or without end.
@@ -293,7 +345,8 @@ function setback(e: unknown, job: { attempts: number; strikes?: number }, lane: 
     passed(everything, now);
     // Only a first try can say something about the line: a message refused before is its own trouble.
     if (job.attempts > 1 || ++lane.refused < REFUSAL_STREAK) {
-      void report(e, doing);
+      // answer() logs a refusal nothing would help, with the comment given up.
+      if (!noPrivateReply(e)) void report(e, doing);
       return { strike: true, refused: true, dueAt: now + strikeWait };
     }
   }
@@ -321,9 +374,14 @@ function setback(e: unknown, job: { attempts: number; strikes?: number }, lane: 
     const refusing = kind === "permanent";
     const because = refusing ? "Instagram is refusing every message" : "Instagram said to slow down";
     const wait = shut(lane.gate, now, because, slowDown);
-    dueAt = lane.gate.until + Math.min(12 * HOUR, 5 * MINUTE * again);
+    dueAt = lane.gate.until + (rateLimited(e) ? Math.min(MINUTE, 5 * SECOND * again) : Math.min(12 * HOUR, 5 * MINUTE * again));
     const what = refusing ? `Instagram has refused ${lane.refused} ${lane.name} in a row, so it isn't about them` : "Instagram says slow down";
-    void alert(refusing ? "refusing" : "slow down", `${doing}: ${what} (${describe(e)}). No ${lane.name} go out for ${span(wait)}. ${safe}`);
+    const text = `${doing}: ${what} (${describe(e)}). No ${lane.name} go out for ${span(wait)}. ${safe}`;
+    const usage = e instanceof GraphError && e.usage ? ` (${e.usage})` : "";
+    if (refusing || accountBlocked(e)) void alert(refusing ? "refusing" : "blocked", text);
+    // A rate limit that passes in minutes is only logged, with Meta's usage headers to say which limit it was.
+    else if (lane.gate.strikes >= SLOW_DOWN_ALERT_AT) void alert("slow down", `${text} ${pace(now)}`, SLOW_DOWN_ALERT_EVERY);
+    else console.warn(`[slow down] ${text}${usage}`);
   }
   return e instanceof GraphError && e.maybeSent ? { strike: true, refused: false, dueAt: now + strikeWait } : { strike: false, refused: false, dueAt };
 }
@@ -341,20 +399,40 @@ async function answer(job: QueuedComment): Promise<string> {
     void alert("too late", `the ${job.keyword} teaser for @${job.username} waited past the 7 days a private reply is allowed. It's given up.`);
     return `failed: too late for a private reply (${who})`;
   }
+  const other = job.username ? otherTeaser(job.username, job.keyword, job.commentId) : undefined;
+  if (other?.status === "sending") {
+    // Two comments a second apart: this one waits to see whether the other's teaser gets through.
+    settleComment(job.commentId, "waiting", { dueAt: clock() + MINUTE }, clock());
+    return `waiting: @${job.username}'s other ${job.keyword} comment is being answered`;
+  }
+  if (other && clock() - other.at < REPEAT_WINDOW) {
+    settleComment(job.commentId, "skipped", {}, clock());
+    return `skipped: @${job.username} got the ${job.keyword} teaser ${span(clock() - other.at)} ago`;
+  }
+  // Busy mode: the giveaway itself, when the line is long and the giveaway is one message.
+  const busy = config.giveawayInReplyAbove;
+  const direct = busy !== undefined && inLine().comments > busy ? giveawayAsReply(job.keyword) : undefined;
   try {
-    await sendTeaser(job.commentId, job.keyword, clock());
+    if (direct) {
+      const reply = await sendMessage({ comment_id: job.commentId }, { text: direct });
+      recordDelivery(reply.recipient_id || `comment ${job.commentId}`, job.keyword, "reply", clock());
+    } else {
+      await sendTeaser(job.commentId, job.keyword, clock());
+    }
   } catch (e) {
-    const doing = `couldn't send the ${job.keyword} teaser to @${job.username}`;
+    const doing = `couldn't send the ${job.keyword} ${direct ? "giveaway as the reply" : "teaser"} to @${job.username}`;
     const { strike, refused, dueAt } = setback(e, job, teasers, doing);
-    const givenUp = (strike && job.strikes + 1 >= (refused ? MAX_REFUSED : MAX_UNANSWERED)) || job.attempts >= MAX_ATTEMPTS;
+    const final = strike && noPrivateReply(e);
+    const givenUp = final || (strike && job.strikes + 1 >= (refused ? MAX_REFUSED : MAX_UNANSWERED)) || job.attempts >= MAX_ATTEMPTS;
     settleComment(job.commentId, givenUp ? "failed" : "waiting", { error: describe(e), dueAt, strike }, clock());
-    if (givenUp) void alert("given up", `${doing} in ${job.attempts} tries (${describe(e)}). It's given up; /admin/requeue puts it back in line.`);
+    if (final) console.warn(`[given up] ${doing}: Instagram won't take a private reply for that comment or person (${describe(e)}).`);
+    else if (givenUp) void alert("given up", `${doing} in ${job.attempts} tries (${describe(e)}). It's given up; /admin/requeue puts it back in line.`);
     return `${strike || givenUp ? "failed" : "waiting"}: ${describe(e)}`;
   }
   settleComment(job.commentId, "sent", {}, clock());
   got(teasers);
 
-  const sent = `teaser sent: ${who}`;
+  const sent = `${direct ? "giveaway sent as the reply" : "teaser sent"}: ${who}`;
   if (!config.publicReplies) return sent;
   const skip = noPublicReply(clock());
   if (skip) return `${sent} (no public reply: ${skip})`;
@@ -386,11 +464,14 @@ function noPublicReply(now: number): string {
 }
 
 /**
- * One giveaway's turn. Every giveaway is one message (the tests insist), so a
- * second try can't repeat a part that already arrived.
+ * One giveaway's turn. Every giveaway is one message (the tests insist for
+ * the file's, /admin/giveaways for the ones added at runtime), so a second try
+ * can't repeat a part that already arrived. The one exception is a runtime
+ * keyword sent with allowSplit: its sender chose several messages, and a second
+ * try starts again from the first.
  */
 async function give(job: QueuedDelivery): Promise<string> {
-  const messages = GIVEAWAYS[job.keyword]?.messages;
+  const messages = giveawayFor(job.keyword)?.messages;
   if (!messages || clock() - job.at > MESSAGE_WINDOW) {
     const why = messages ? "too late: a DM may follow theirs for 24 hours" : "this keyword has no giveaway any more";
     settleDelivery(job.id, "failed", { error: why });
@@ -398,7 +479,7 @@ async function give(job: QueuedDelivery): Promise<string> {
     return `failed: ${why} (${job.keyword})`;
   }
   try {
-    for (const text of messages) await sendMessage({ id: job.userId }, { text });
+    for (const text of messages.length === 1 ? [withGroupLine(messages[0])] : messages) await sendMessage({ id: job.userId }, { text });
   } catch (e) {
     const doing = `couldn't send the ${job.keyword} giveaway to someone who asked for it`;
     const { strike, dueAt } = setback(e, job, giveaways, doing);

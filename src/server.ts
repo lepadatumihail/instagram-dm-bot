@@ -3,7 +3,7 @@ import { createApp, webhooksRead } from "./app.ts";
 import { config, DAY, HOUR, MINUTE, SECOND } from "./config.ts";
 import { closeDb, kvGet, kvSet, openDb, prune } from "./db.ts";
 import { ownAccount } from "./instagram/bot.ts";
-import { KEYWORDS } from "./instagram/giveaways.ts";
+import { keywordCounts } from "./instagram/giveaways.ts";
 import { clearLeftovers, postsAtRest, runPosts } from "./instagram/posts.ts";
 import { pump, stopQueue } from "./instagram/queue.ts";
 import { sweepOnTimer } from "./instagram/sweep.ts";
@@ -18,7 +18,9 @@ prune();
 if (!kvGet("sweep_since")) kvSet("sweep_since", String(Date.now()));
 
 const server = createApp().listen(config.port, () => {
-  console.log(`instagram-dm-bot listening on :${config.port}, ${KEYWORDS.size} keywords`);
+  // The keywords from the file, and the ones added through /admin/giveaways, which the database kept.
+  const { file, runtime } = keywordCounts();
+  console.log(`instagram-dm-bot listening on :${config.port}, ${file + runtime} keywords${runtime ? ` (${runtime} of them added while it ran)` : ""}`);
 });
 
 if (config.seedToken) {

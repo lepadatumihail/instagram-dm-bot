@@ -7,10 +7,10 @@
  * A note counts when it names its keyword in one of the two shapes they use:
  *   "# What to send people who comment AGENCY": the DM is the text between the
  *     first two "---" lines (above them are your own notes, below the caption);
- *   "## DM for people who comment GUIDE": the DM runs to the next heading or
+ *   "## DM for people who comment WORKFLOW": the DM runs to the next heading or
  *     "---" line.
- * The teaser's promise ("the guide") comes from the caption line
- * "Comment GUIDE and I'll send you the guide 👇"; a note without
+ * The teaser's promise ("the workflow") comes from the caption line
+ * "Comment WORKFLOW and I'll send you the workflow 👇"; a note without
  * one promises "the link".
  *
  * Instagram takes at most 1,000 bytes per message, so a longer DM is split at
@@ -60,7 +60,7 @@ function tidy(dm: string): string {
     .trim();
 }
 
-/** "the guide" from "Comment GUIDE and I'll send you the guide 👇". */
+/** "the workflow" from "Comment WORKFLOW and I'll send you the workflow 👇". */
 function promiseOf(text: string, keyword: string): string {
   const line = text.match(new RegExp(`Comment ${keyword} and I(?:'|’)ll send you (.+)`, "i"));
   return line ? line[1].replace(/[\s.!👇]+$/u, "").trim() : "the link";
